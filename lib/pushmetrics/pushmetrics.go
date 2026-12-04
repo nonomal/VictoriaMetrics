@@ -24,9 +24,12 @@ var (
 	disableCompression = flag.Bool("pushmetrics.disableCompression", false, "Whether to disable request body compression when pushing metrics to every -pushmetrics.url")
 )
 
-func init() {
+// InitSecretFlags manages the secret flags for this pkg and must be called by app-level initSecretFlags.
+// It should run before logger initialization and package Init() (if exists).
+func InitSecretFlags() {
 	// The -pushmetrics.url flag can contain basic auth creds, so it mustn't be visible when exposing the flags.
 	flagutil.RegisterSecretFlag("pushmetrics.url")
+	flagutil.RegisterSecretFlag("pushmetrics.header")
 }
 
 var (
@@ -48,6 +51,29 @@ func Init() {
 			logger.Fatalf("cannot initialize pushmetrics: %s", err)
 		}
 	}
+}
+
+type Config struct {
+	URLs               []string
+	Interval           time.Duration
+	ExtraLabels        []string
+	Headers            []string
+	DisableCompression bool
+}
+
+// InitWith must be called after logger.Init
+// Supersedes command-line flags related to pushmetrics and initializes pushmetrics with the given config.
+// This is needed for vmctl integration, see: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10375
+func InitWith(c *Config) {
+	*pushURL = c.URLs
+	*pushExtraLabel = c.ExtraLabels
+	*pushHeader = c.Headers
+	*disableCompression = c.DisableCompression
+	if c.Interval > 0 {
+		*pushInterval = c.Interval
+	}
+
+	Init()
 }
 
 // Stop stops the periodic push of metrics.
@@ -80,20 +106,19 @@ func StopAndPush() {
 	extraLabels := strings.Join(*pushExtraLabel, ",")
 	for _, pu := range *pushURL {
 		// push to all destinations in parallel to speed up shutdown
-		wg.Add(1)
-		go func(pushURL string) {
+		wg.Go(func() {
 			ctxLocal, cancel := context.WithTimeout(context.Background(), *pushInterval)
 			opts := &metrics.PushOptions{
 				ExtraLabels:        extraLabels,
 				Headers:            *pushHeader,
 				DisableCompression: *disableCompression,
+				LogErr:             logger.Errorf,
 			}
-			if err := metrics.PushMetricsExt(ctxLocal, pushURL, appmetrics.WritePrometheusMetrics, opts); err != nil {
-				logger.Errorf("failed to push metrics to %q: %s", pushURL, err)
+			if err := metrics.PushMetricsExt(ctxLocal, pu, appmetrics.WritePrometheusMetrics, opts); err != nil {
+				logger.Errorf("failed to push metrics to %q: %s", pu, err)
 			}
 			cancel()
-			wg.Done()
-		}(pu)
+		})
 	}
 	wg.Wait()
 	logger.Infof("pushing metrics on shutdown finished in %.3f seconds", time.Since(startTime).Seconds())

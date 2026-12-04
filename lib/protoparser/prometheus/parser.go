@@ -223,7 +223,7 @@ func (r *Row) unmarshal(s string, tagsPool []Tag, noEscapes bool) ([]Tag, error)
 		// This looks like OpenMetrics timestamp in Unix seconds.
 		// Convert it to milliseconds.
 		//
-		// See https://github.com/OpenObservability/OpenMetrics/blob/master/specification/OpenMetrics.md#timestamps
+		// See https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md#timestamps
 		ts *= 1000
 	}
 	r.Timestamp = int64(ts)
@@ -550,6 +550,10 @@ func getLinesIterator() *linesIterator {
 
 func putLinesIterator(li *linesIterator) {
 	li.a = nil
+	clear(li.rows[:cap(li.rows)])
+	li.rows = li.rows[:0]
+	clear(li.tagsPool[:cap(li.tagsPool)])
+	li.tagsPool = li.tagsPool[:0]
 	linesIteratorPool.Put(li)
 }
 
@@ -747,7 +751,7 @@ func AreIdenticalSeriesFast(s1, s2 string) bool {
 }
 
 func isNumeric(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if numericChars[s[i]] {
 			continue
 		}
@@ -882,8 +886,18 @@ func unmarshalMetadata(dst []Metadata, s string, errLogger func(s string)) []Met
 			md.Type = prompb.MetricTypeHistogram
 		case "summary":
 			md.Type = prompb.MetricTypeSummary
-		case "untyped":
+		case "untyped", "unknown":
+			// "untyped" is the Prometheus exposition format name; "unknown" is the OpenMetrics equivalent.
 			md.Type = prompb.MetricTypeUnknown
+		case "info":
+			// OpenMetrics info type - see https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md
+			md.Type = prompb.MetricTypeInfo
+		case "gaugehistogram":
+			// OpenMetrics GaugeHistogram type
+			md.Type = prompb.MetricTypeGaugeHistogram
+		case "stateset":
+			// OpenMetrics StateSet type
+			md.Type = prompb.MetricTypeStateset
 		default:
 			if errLogger != nil {
 				errLogger(fmt.Sprintf("cannot unmarshal metadata line %q: TYPE is invalid", fullLine))

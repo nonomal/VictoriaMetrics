@@ -36,6 +36,7 @@ func WritePrometheusMetrics(w io.Writer) {
 	if currentTime.Sub(metricsCacheLastUpdateTime) > time.Second {
 		var bb bytesutil.ByteBuffer
 		writePrometheusMetrics(&bb)
+		writeOSMetrics(&bb)
 		metricsCache.Store(&bb)
 		metricsCacheLastUpdateTime = currentTime
 	}
@@ -64,6 +65,9 @@ func writePrometheusMetrics(w io.Writer) {
 	// Export start time and uptime in seconds
 	metrics.WriteGaugeUint64(w, "vm_app_start_timestamp", uint64(startTime.Unix()))
 	metrics.WriteGaugeUint64(w, "vm_app_uptime_seconds", uint64(time.Since(startTime).Seconds()))
+	if uncleanShutdownEnabled.Load() {
+		metrics.WriteGaugeUint64(w, "vm_app_prev_shutdown_unclean", uncleanShutdown)
+	}
 
 	// Export flags as metrics.
 	isSetMap := make(map[string]bool)

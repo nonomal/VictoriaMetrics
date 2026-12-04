@@ -26,7 +26,7 @@ var (
 )
 
 func (mr *Resolver) expandValueRecursively(ctx context.Context, value any) (any, error) {
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		val, changed, err := mr.expandValue(ctx, value)
 		if err != nil {
 			return nil, err
@@ -137,7 +137,10 @@ func (mr *Resolver) findURI(input string) string {
 	}
 	// if we found an odd number of immediately $ preceding ${, then the expansion is escaped
 	if count%2 == 1 {
-		return ""
+		if !strings.Contains(remaining, "}") {
+			return ""
+		}
+		return mr.findURI(remaining)
 	}
 
 	return input[openIndex : closeIndex+1]

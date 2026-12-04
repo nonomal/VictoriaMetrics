@@ -12,6 +12,7 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/consistenthash"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fs"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/persistentqueue"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/prommetadata"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/protoparser/prometheus"
@@ -25,15 +26,15 @@ func TestGetLabelsHash_Distribution(t *testing.T) {
 		t.Helper()
 
 		// Distribute itemsCount hashes returned by getLabelsHash() across bucketsCount buckets.
-		itemsCount := 1_000 * bucketsCount
+		itemsCount := 10_000 * bucketsCount
 		m := make([]int, bucketsCount)
 		var labels []prompb.Label
-		for i := 0; i < itemsCount; i++ {
+		for i := range itemsCount {
 			labels = append(labels[:0], prompb.Label{
 				Name:  "__name__",
 				Value: fmt.Sprintf("some_name_%d", i),
 			})
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				labels = append(labels, prompb.Label{
 					Name:  fmt.Sprintf("label_%d", j),
 					Value: fmt.Sprintf("value_%d_%d", i, j),
@@ -44,10 +45,12 @@ func TestGetLabelsHash_Distribution(t *testing.T) {
 		}
 
 		// Verify that the distribution is even
-		expectedItemsPerBucket := itemsCount / bucketsCount
+		expectedItemsPerBucket := float64(itemsCount / bucketsCount)
+		allowedDeviation := math.Round(float64(expectedItemsPerBucket) * 0.04)
 		for _, n := range m {
-			if math.Abs(1-float64(n)/float64(expectedItemsPerBucket)) > 0.04 {
-				t.Fatalf("unexpected items in the bucket for %d buckets; got %d; want around %d", bucketsCount, n, expectedItemsPerBucket)
+			if math.Abs(expectedItemsPerBucket-float64(n)) > allowedDeviation {
+				t.Fatalf("unexpected items in the bucket for %d buckets; got %d; want in range [%.0f, %.0f]",
+					bucketsCount, n, expectedItemsPerBucket-allowedDeviation, expectedItemsPerBucket+allowedDeviation)
 			}
 		}
 	}
@@ -248,7 +251,7 @@ func TestShardAmountRemoteWriteCtx(t *testing.T) {
 		seriesCount := 100000
 		// build 1000000 series
 		tssBlock := make([]prompb.TimeSeries, 0, seriesCount)
-		for i := 0; i < seriesCount; i++ {
+		for i := range seriesCount {
 			tssBlock = append(tssBlock, prompb.TimeSeries{
 				Labels: []prompb.Label{
 					{
@@ -269,7 +272,7 @@ func TestShardAmountRemoteWriteCtx(t *testing.T) {
 		// build active time series set
 		nodes := make([]string, 0, remoteWriteCount)
 		activeTimeSeriesByNodes := make([]map[string]struct{}, remoteWriteCount)
-		for i := 0; i < remoteWriteCount; i++ {
+		for i := range remoteWriteCount {
 			nodes = append(nodes, fmt.Sprintf("node%d", i))
 			activeTimeSeriesByNodes[i] = make(map[string]struct{})
 		}
@@ -373,4 +376,39 @@ func TestCalculateHealthyRwctxIdx(t *testing.T) {
 	f(5, []int{4}, []int{0, 1, 2, 3})
 	f(1, []int{0}, nil)
 	f(1, []int{}, []int{0})
+}
+
+func TestIsMetadataEnabledForURL(t *testing.T) {
+	oldEnableMetadata := prommetadata.SetEnabled(true)
+	defer prommetadata.SetEnabled(oldEnableMetadata)
+
+	oldDisableMetadataPerURL := append([]bool(nil), (*disableMetadataPerURL)...)
+	oldEnableMdx := append([]bool(nil), (*enableMdx)...)
+	defer func() {
+		*disableMetadataPerURL = oldDisableMetadataPerURL
+		*enableMdx = oldEnableMdx
+	}()
+
+	f := func(name string, disableMetadataValues, enableMdxValues []bool, globalEnableMetadata bool, expected []bool) {
+		t.Helper()
+		*disableMetadataPerURL = append((*disableMetadataPerURL)[:0], disableMetadataValues...)
+		*enableMdx = append((*enableMdx)[:0], enableMdxValues...)
+		prommetadata.SetEnabled(globalEnableMetadata)
+
+		for argIdx, expectedValue := range expected {
+			if got := isMetadataEnabledForURL(argIdx); got != expectedValue {
+				t.Fatalf("%s: unexpected metadata enabled value for argIdx=%d; got %v; want %v", name, argIdx, got, expectedValue)
+			}
+		}
+	}
+
+	f("enable metadata globally", nil, nil, true, []bool{true, true})
+	f("disable metadata globally", nil, nil, false, []bool{false, false})
+	f("explicitly disable metadata for all URLs", []bool{true}, nil, true, []bool{false, false})
+	f("explicitly disable metadata for matching URL", []bool{false, true}, nil, true, []bool{true, false})
+
+	// for mdx url
+	f("metadata is disabled for mdx URL", nil, []bool{true}, true, []bool{false, false})
+	f("metadata is disabled for mdx URL and -disableMetadata=false will be ignored", []bool{false, false}, []bool{false, true}, true, []bool{true, false})
+
 }

@@ -45,7 +45,13 @@ func (sdc *SDConfig) GetLabels(baseDir string) ([]*promutil.Labels, error) {
 
 // MustStop stops further usage for sdc.
 func (sdc *SDConfig) MustStop() {
-	_ = configMap.Delete(sdc)
+	v := configMap.Delete(sdc)
+	if v != nil {
+		cfg := v.(*apiConfig)
+		for _, client := range cfg.cs {
+			client.Stop()
+		}
+	}
 }
 
 // getAppsLabels takes an array of Marathon apps and converts them into labels.
@@ -86,7 +92,7 @@ func getAppLabels(app *app) []*promutil.Labels {
 		ports = make([]uint32, len(app.PortDefinitions))
 		labels = make([]map[string]string, len(app.PortDefinitions))
 
-		for i := 0; i < len(app.PortDefinitions); i++ {
+		for i := range app.PortDefinitions {
 			labels[i] = app.PortDefinitions[i].Labels
 			// When requirePorts is false, this port becomes the 'servicePort', not the listen port.
 			// In this case, the port needs to be taken from the task instead of the app.
@@ -166,7 +172,7 @@ func extractPortMapping(portMappings []portMapping, containerNet bool) ([]uint32
 	ports := make([]uint32, len(portMappings))
 	labels := make([]map[string]string, len(portMappings))
 
-	for i := 0; i < len(portMappings); i++ {
+	for i := range portMappings {
 		labels[i] = portMappings[i].Labels
 
 		if containerNet {

@@ -17,7 +17,7 @@ EXTRA_GO_BUILD_TAGS ?=
 GO_BUILDINFO = -X '$(PKG_PREFIX)/lib/buildinfo.Version=$(APP_NAME)-$(DATEINFO_TAG)-$(BUILDINFO_TAG)'
 TAR_OWNERSHIP ?= --owner=1000 --group=1000
 
-GOLANGCI_LINT_VERSION := 2.7.2
+GOLANGCI_LINT_VERSION := 2.15.0
 
 .PHONY: $(MAKECMDGOALS)
 
@@ -170,6 +170,24 @@ vmutils-openbsd-amd64: \
 	vmrestore-openbsd-amd64 \
 	vmctl-openbsd-amd64
 
+vmutils-netbsd-amd64: \
+	vmagent-netbsd-amd64 \
+	vmalert-netbsd-amd64 \
+	vmalert-tool-netbsd-amd64 \
+	vmauth-netbsd-amd64 \
+	vmbackup-netbsd-amd64 \
+	vmrestore-netbsd-amd64 \
+	vmctl-netbsd-amd64
+
+vmutils-solaris-amd64: \
+	vmagent-solaris-amd64 \
+	vmalert-solaris-amd64 \
+	vmalert-tool-solaris-amd64 \
+	vmauth-solaris-amd64 \
+	vmbackup-solaris-amd64 \
+	vmrestore-solaris-amd64 \
+	vmctl-solaris-amd64
+
 vmutils-windows-amd64: \
 	vmagent-windows-amd64 \
 	vmalert-windows-amd64 \
@@ -178,6 +196,15 @@ vmutils-windows-amd64: \
 	vmbackup-windows-amd64 \
 	vmrestore-windows-amd64 \
 	vmctl-windows-amd64
+
+vmutils-windows-arm64: \
+	vmagent-windows-arm64 \
+	vmalert-windows-arm64 \
+	vmalert-tool-windows-arm64 \
+	vmauth-windows-arm64 \
+	vmbackup-windows-arm64 \
+	vmrestore-windows-arm64 \
+	vmctl-windows-arm64
 
 # When adding a new crossbuild target, please also add it to the .github/workflows/build.yml
 crossbuild:
@@ -194,7 +221,8 @@ victoria-metrics-crossbuild: \
 	victoria-metrics-darwin-arm64 \
 	victoria-metrics-freebsd-amd64 \
 	victoria-metrics-openbsd-amd64 \
-	victoria-metrics-windows-amd64
+	victoria-metrics-windows-amd64 \
+	victoria-metrics-windows-arm64
 
 # When adding a new crossbuild target, please also add it to the .github/workflows/build.yml
 vmutils-crossbuild: \
@@ -207,7 +235,8 @@ vmutils-crossbuild: \
 	vmutils-darwin-arm64 \
 	vmutils-freebsd-amd64 \
 	vmutils-openbsd-amd64 \
-	vmutils-windows-amd64
+	vmutils-windows-amd64 \
+	vmutils-windows-arm64
 
 publish-final-images:
 	PKG_TAG=$(TAG) APP_NAME=victoria-metrics $(MAKE) publish-via-docker-from-rc && \
@@ -271,7 +300,8 @@ release-victoria-metrics: \
 	release-victoria-metrics-darwin-arm64 \
 	release-victoria-metrics-freebsd-amd64 \
 	release-victoria-metrics-openbsd-amd64 \
-	release-victoria-metrics-windows-amd64
+	release-victoria-metrics-windows-amd64 \
+	release-victoria-metrics-windows-arm64
 
 release-victoria-metrics-linux-386:
 	GOOS=linux GOARCH=386 $(MAKE) release-victoria-metrics-goos-goarch
@@ -303,6 +333,9 @@ release-victoria-metrics-openbsd-amd64:
 release-victoria-metrics-windows-amd64:
 	GOARCH=amd64 $(MAKE) release-victoria-metrics-windows-goarch
 
+release-victoria-metrics-windows-arm64:
+	GOARCH=arm64 $(MAKE) release-victoria-metrics-windows-goarch
+
 release-victoria-metrics-goos-goarch: victoria-metrics-$(GOOS)-$(GOARCH)-prod
 	cd bin && \
 		tar $(TAR_OWNERSHIP) --transform="flags=r;s|-$(GOOS)-$(GOARCH)||" -czf victoria-metrics-$(GOOS)-$(GOARCH)-$(PKG_TAG).tar.gz \
@@ -332,7 +365,8 @@ release-vmutils: \
 	release-vmutils-darwin-arm64 \
 	release-vmutils-freebsd-amd64 \
 	release-vmutils-openbsd-amd64 \
-	release-vmutils-windows-amd64
+	release-vmutils-windows-amd64 \
+	release-vmutils-windows-arm64
 
 release-vmutils-linux-386:
 	GOOS=linux GOARCH=386 $(MAKE) release-vmutils-goos-goarch
@@ -363,6 +397,9 @@ release-vmutils-openbsd-amd64:
 
 release-vmutils-windows-amd64:
 	GOARCH=amd64 $(MAKE) release-vmutils-windows-goarch
+
+release-vmutils-windows-arm64:
+	GOARCH=arm64 $(MAKE) release-vmutils-windows-goarch
 
 release-vmutils-goos-goarch: \
 	vmagent-$(GOOS)-$(GOARCH)-prod \
@@ -443,37 +480,46 @@ fmt:
 	gofmt -l -w -s ./apptest
 
 vet:
-	GOEXPERIMENT=synctest go vet ./lib/...
+	go vet -tags 'synctest' ./lib/...
 	go vet ./app/...
 	go vet ./apptest/...
 
-check-all: fmt vet golangci-lint govulncheck
+check-all: fmt vet golangci-lint
 
 clean-checkers: remove-golangci-lint remove-govulncheck
 
 test:
-	GOEXPERIMENT=synctest go test ./lib/... ./app/...
+	go test -tags 'synctest' ./lib/... ./app/...
 
 test-race:
-	GOEXPERIMENT=synctest go test -race ./lib/... ./app/...
+	go test -tags 'synctest' -race ./lib/... ./app/...
+
+# Limit GOMAXPROCS to reduce memory usage on 32-bit builds.
+# See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11612
+test-386:
+	GOARCH=386 GOMAXPROCS=4 go test -tags 'synctest' ./lib/... ./app/...
 
 test-pure:
-	GOEXPERIMENT=synctest CGO_ENABLED=0 go test ./lib/... ./app/...
+	CGO_ENABLED=0 go test -tags 'synctest' ./lib/... ./app/...
 
 test-full:
-	GOEXPERIMENT=synctest go test -coverprofile=coverage.txt -covermode=atomic ./lib/... ./app/...
+	go test -tags 'synctest' -coverprofile=coverage.txt -covermode=atomic ./lib/... ./app/...
 
+# Limit GOMAXPROCS to reduce memory usage on 32-bit builds.
+# See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11612
 test-full-386:
-	GOEXPERIMENT=synctest GOARCH=386 go test -coverprofile=coverage.txt -covermode=atomic ./lib/... ./app/...
-
-integration-test:
-	$(MAKE) apptest
+	GOARCH=386 GOMAXPROCS=4 go test -tags 'synctest' -coverprofile=coverage.txt -covermode=atomic ./lib/... ./app/...
 
 apptest:
-	$(MAKE) victoria-metrics vmagent vmalert vmauth vmctl vmbackup vmrestore
-	go test ./apptest/... -skip="^Test(Cluster|Legacy).*"
+	$(MAKE) victoria-metrics-race vmagent-race vmalert-race vmauth-race vmctl-race vmbackup-race vmrestore-race
+	GORACE="halt_on_error=1" go test ./apptest/... -skip="^Test(Cluster|Mixed|Legacy).*"
 
-integration-test-legacy: victoria-metrics vmbackup vmrestore
+# apptest-legacy132 runs apptests that check the compatibility of v1.132.0 with
+# later versions.
+#
+# v1.132.0 is the last version that writes legacy index, i.e. one that is stored
+# in -storageDataPath/indexdb.
+apptest-legacy132: victoria-metrics-race vmbackup-race vmrestore-race
 	OS=$$(uname | tr '[:upper:]' '[:lower:]'); \
 	ARCH=$$(uname -m | tr '[:upper:]' '[:lower:]' | sed 's/x86_64/amd64/'); \
 	VERSION=v1.132.0; \
@@ -485,22 +531,60 @@ integration-test-legacy: victoria-metrics vmbackup vmrestore
 		curl --output-dir /tmp -LO $${URL}/$${VMSINGLE} && tar xzf /tmp/$${VMSINGLE} -C $${DIR} && \
 		curl --output-dir /tmp -LO $${URL}/$${VMCLUSTER} && tar xzf /tmp/$${VMCLUSTER} -C $${DIR} \
 	); \
-	VM_LEGACY_VMSINGLE_PATH=$${DIR}/victoria-metrics-prod \
-	VM_LEGACY_VMSTORAGE_PATH=$${DIR}/vmstorage-prod \
-	go test ./apptest/tests -run="^TestLegacySingle.*"
+	VMSINGLE_V1_132_0_PATH=$${DIR}/victoria-metrics-prod \
+	VMSTORAGE_V1_132_0_PATH=$${DIR}/vmstorage-prod \
+	GORACE="halt_on_error=1" go test ./apptest/tests -run="^TestLegacy132Single.*"
+
+# apptest-legacy157 runs apptests that check the compatibility of v1.157.0 with
+# later versions.
+#
+# v1.157.0 is the last version that writes and reads both global and per-day
+# indexes when -disablePerDayIndex is false.
+apptest-legacy157: victoria-metrics-race
+	OS=$$(uname | tr '[:upper:]' '[:lower:]'); \
+	ARCH=$$(uname -m | tr '[:upper:]' '[:lower:]' | sed 's/x86_64/amd64/'); \
+	VERSION=v1.157.0; \
+	VMSINGLE=victoria-metrics-$${OS}-$${ARCH}-$${VERSION}.tar.gz; \
+	VMCLUSTER=victoria-metrics-$${OS}-$${ARCH}-$${VERSION}-cluster.tar.gz; \
+	URL=https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$${VERSION}; \
+	DIR=/tmp/$${VERSION}; \
+	test -d $${DIR} || (mkdir $${DIR} && \
+		curl --output-dir /tmp -LO $${URL}/$${VMSINGLE} && tar xzf /tmp/$${VMSINGLE} -C $${DIR} && \
+		curl --output-dir /tmp -LO $${URL}/$${VMCLUSTER} && tar xzf /tmp/$${VMCLUSTER} -C $${DIR} \
+	); \
+	VMSINGLE_V1_157_0_PATH=$${DIR}/victoria-metrics-prod \
+	VMSTORAGE_V1_157_0_PATH=$${DIR}/vmstorage-prod \
+	GORACE="halt_on_error=1" go test ./apptest/tests -run="^TestLegacy157Single.*"
+
+# apptest-mixed runs apptests that verify mixed setups where vmsingle and
+# vmcluster coexist.
+apptest-mixed: victoria-metrics-race
+	OS=$$(uname | tr '[:upper:]' '[:lower:]'); \
+	ARCH=$$(uname -m | tr '[:upper:]' '[:lower:]' | sed 's/x86_64/amd64/'); \
+	VERSION=v1.147.0; \
+	VMSINGLE=victoria-metrics-$${OS}-$${ARCH}-$${VERSION}.tar.gz; \
+	VMCLUSTER=victoria-metrics-$${OS}-$${ARCH}-$${VERSION}-cluster.tar.gz; \
+	URL=https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$${VERSION}; \
+	DIR=/tmp/$${VERSION}; \
+	test -d $${DIR} || (mkdir $${DIR} && \
+		curl --output-dir /tmp -LO $${URL}/$${VMSINGLE} && tar xzf /tmp/$${VMSINGLE} -C $${DIR} && \
+		curl --output-dir /tmp -LO $${URL}/$${VMCLUSTER} && tar xzf /tmp/$${VMCLUSTER} -C $${DIR} \
+	); \
+	VMSELECT_PATH=$${DIR}/vmselect-prod \
+	GORACE="halt_on_error=1" go test ./apptest/tests -run="^TestMixed.*"
 
 benchmark:
-	GOEXPERIMENT=synctest go test -bench=. ./lib/...
-	go test -bench=. ./app/...
+	go test -run=NO_TESTS -bench=. ./lib/...
+	go test -run=NO_TESTS -bench=. ./app/...
 
 benchmark-pure:
-	GOEXPERIMENT=synctest CGO_ENABLED=0 go test -bench=. ./lib/...
-	CGO_ENABLED=0 go test -bench=. ./app/...
+	CGO_ENABLED=0 go test -run=NO_TESTS -bench=. ./lib/...
+	CGO_ENABLED=0 go test -run=NO_TESTS -bench=. ./app/...
 
 vendor-update:
 	go get -u ./lib/...
 	go get -u ./app/...
-	go mod tidy -compat=1.24
+	go mod tidy -compat=1.26
 	go mod vendor
 
 app-local:
@@ -524,16 +608,28 @@ install-qtc:
 
 
 golangci-lint: install-golangci-lint
-	GOEXPERIMENT=synctest golangci-lint run
+	golangci-lint run --build-tags 'synctest'
 
 install-golangci-lint:
-	which golangci-lint && (golangci-lint --version | grep -q $(GOLANGCI_LINT_VERSION)) || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(shell go env GOPATH)/bin v$(GOLANGCI_LINT_VERSION)
+	which golangci-lint && (golangci-lint --version | grep -q $(GOLANGCI_LINT_VERSION)) || curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b $(shell go env GOPATH)/bin v$(GOLANGCI_LINT_VERSION)
 
 remove-golangci-lint:
 	rm -rf `which golangci-lint`
 
 govulncheck: install-govulncheck
-	govulncheck ./...
+	@# Pin the toolchain to the Go version from go.mod, so standard library vulnerabilities
+	@# are checked against the version used for building releases instead of the locally installed Go.
+	GO_VERSION=$$(go list -m -f '{{.GoVersion}}'); \
+	GOTOOLCHAIN=go$$GO_VERSION govulncheck ./...
+
+govulncheck-docker:
+	docker run -w $(PWD) -v $(PWD):$(PWD) \
+		-v govulncheck-gomod-cache:/root/go/pkg/mod \
+		-v govulncheck-gobuild-cache:/root/.cache/go-build \
+		-v govulncheck-go-bin:/root/go/bin \
+		--env="GOCACHE=/root/.cache/go-build" \
+		--env="GOMODCACHE=/root/go/pkg/mod" \
+		"$(GO_BUILDER_IMAGE)" /bin/sh -c "which govulncheck || go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./..."
 
 install-govulncheck:
 	which govulncheck || go install golang.org/x/vuln/cmd/govulncheck@latest

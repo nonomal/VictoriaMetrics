@@ -53,9 +53,12 @@ type QuerierParams struct {
 	// and we will add evaluation interval as an additional timeFilter when querying.
 	ApplyIntervalAsTimeFilter bool
 	EvaluationInterval        time.Duration
-	QueryParams               url.Values
-	Headers                   map[string]string
-	Debug                     bool
+	// QueryStep overrides `step` param for instant queries if set.
+	// It's only valid for prometheus datasource.
+	QueryStep   time.Duration
+	QueryParams url.Values
+	Headers     map[string]string
+	Debug       bool
 }
 
 // Metric is the basic entity which should be return by datasource
@@ -87,6 +90,7 @@ func (m *Metric) DelLabel(key string) {
 	for i, l := range m.Labels {
 		if l.Name == key {
 			m.Labels = append(m.Labels[:i], m.Labels[i+1:]...)
+			break
 		}
 	}
 }
@@ -134,7 +138,7 @@ func (ls Labels) String() string {
 func LabelCompare(a, b Labels) int {
 	l := min(len(b), len(a))
 
-	for i := 0; i < l; i++ {
+	for i := range l {
 		if a[i].Name != b[i].Name {
 			if a[i].Name < b[i].Name {
 				return -1

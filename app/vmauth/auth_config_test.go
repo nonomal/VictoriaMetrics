@@ -2,10 +2,15 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v2"
 
@@ -213,6 +218,15 @@ users:
   - url_prefix: http://foobar
 `)
 
+	// deny_paths without src_paths, src_hosts, src_query_args or src_headers
+	f(`
+users:
+- username: a
+  url_map:
+  - deny_paths: ['/admin']
+    url_prefix: http://foobar
+`)
+
 	// Invalid regexp in src_paths
 	f(`
 users:
@@ -231,6 +245,16 @@ users:
     url_prefix: http://foobar
 `)
 
+	// Invalid regexp in deny_paths
+	f(`
+users:
+- username: a
+  url_map:
+  - src_paths: ['/foo']
+    deny_paths: ['fo[obar']
+    url_prefix: http://foobar
+`)
+
 	// Invalid src_query_args
 	f(`
 users:
@@ -246,6 +270,26 @@ users:
 - username: a
   url_map:
   - src_headers: abc
+    url_prefix: http://foobar
+`)
+
+	// src_query_args_match_all without src_query_args
+	f(`
+users:
+- username: a
+  url_map:
+  - src_paths: ['/foobar']
+    src_query_args_match_all: true
+    url_prefix: http://foobar
+`)
+
+	// src_headers_match_all without src_headers
+	f(`
+users:
+- username: a
+  url_map:
+  - src_paths: ['/foobar']
+    src_headers_match_all: true
     url_prefix: http://foobar
 `)
 
@@ -276,6 +320,50 @@ users:
   url_prefix: http://foo.bar
   metric_labels:
     not-prometheus-compatible: value
+`)
+	// placeholder in url_prefix
+	f(`
+users:
+- username: foo
+  password: bar
+  url_prefix: 'http://ahost/{{a_placeholder}}/foobar'
+`)
+	// placeholder in a header
+	f(`
+users:
+- username: foo
+  password: bar
+  headers:
+  - 'X-Foo: {{a_placeholder}}'
+  url_prefix: 'http://ahost'
+`)
+	// placeholder in url_prefix
+	f(`
+users:
+- username: foo
+  password: bar
+  url_prefix: 'http://ahost/{{a_placeholder}}/foobar'
+`)
+	// placeholder in a header in url_map
+	f(`
+users:
+- username: foo
+  password: bar
+  url_map:
+    - src_paths: ["/select/.*"]
+      headers:
+        - 'X-Foo: {{a_placeholder}}'
+      url_prefix: 'http://ahost'
+`)
+
+	// placeholder in a header in url_map
+	f(`
+users:
+- username: foo
+  password: bar
+  url_map:
+    - src_paths: ["/select/.*"]
+      url_prefix: 'http://ahost/{{a_placeholder}}/foobar'
 `)
 }
 
@@ -378,7 +466,7 @@ users:
 			RetryStatusCodes:       []int{500, 501},
 			LoadBalancingPolicy:    "first_available",
 			MergeQueryArgs:         []string{"foo", "bar"},
-			DropSrcPathPrefixParts: intp(1),
+			DropSrcPathPrefixParts: new(1),
 			DiscoverBackendIPs:     &discoverBackendIPsTrue,
 		},
 	}, nil)
@@ -407,6 +495,7 @@ users:
 		URLMaps: []URLMap{
 			{
 				SrcPaths:  getRegexs([]string{"/api/v1/query", "/api/v1/query_range", "/api/v1/label/[^./]+/.+"}),
+				DenyPaths: getRegexs([]string{"/api/v1/query_range"}),
 				URLPrefix: mustParseURL("http://vmselect/select/0/prometheus"),
 			},
 			{
@@ -437,6 +526,7 @@ users:
 - bearer_token: foo
   url_map:
   - src_paths: ["/api/v1/query","/api/v1/query_range","/api/v1/label/[^./]+/.+"]
+    deny_paths: ["/api/v1/query_range"]
     url_prefix: http://vmselect/select/0/prometheus
   - src_paths: ["/api/v1/write"]
     src_hosts: ["foo\\.bar", "baz:1234"]
@@ -621,6 +711,49 @@ unauthorized_user:
 			},
 		},
 	})
+
+	// skip user info with jwt, it is parsed by parseJWTUsers
+	f(`
+users:
+- username: foo
+  password: bar
+  url_prefix: http://aaa:343/bbb
+- jwt: {skip_verify: true}
+  url_prefix: http://aaa:343/bbb
+`, map[string]*UserInfo{
+		getHTTPAuthBasicToken("foo", "bar"): {
+			Username:  "foo",
+			Password:  "bar",
+			URLPrefix: mustParseURL("http://aaa:343/bbb"),
+		},
+	}, nil)
+
+	// Multiple users with access logs enabled
+	f(`
+users:
+- username: foo
+  url_prefix: http://foo
+  access_log: {}
+- username: bar
+  url_prefix: https://bar/x/
+  access_log:
+    headers:
+      - "Accept-Encoding"
+    filters:
+      skip_status_codes: [404]
+`, map[string]*UserInfo{
+		getHTTPAuthBasicToken("foo", ""): {
+			Username:  "foo",
+			URLPrefix: mustParseURL("http://foo"),
+			AccessLog: &AccessLog{},
+		},
+		getHTTPAuthBasicToken("bar", ""): {
+			Username:  "bar",
+			URLPrefix: mustParseURL("https://bar/x/"),
+			AccessLog: &AccessLog{Headers: []string{"Accept-Encoding"}, Filters: &AccessLogFilters{SkipStatusCodes: []int{404}}},
+		},
+	}, nil)
+
 }
 
 func TestParseAuthConfigPassesTLSVerificationConfig(t *testing.T) {
@@ -831,7 +964,7 @@ func TestBrokenBackend(t *testing.T) {
 	bus[1].setBroken()
 
 	// broken backend should never return while there are healthy backends
-	for i := 0; i < 1e3; i++ {
+	for range int(1e3) {
 		b := up.getBackendURL()
 		if b.isBroken() {
 			t.Fatalf("unexpected broken backend %q", b.url)
@@ -839,33 +972,14 @@ func TestBrokenBackend(t *testing.T) {
 	}
 }
 
-func TestDiscoverBackendIPsWithIPV6(t *testing.T) {
-	f := func(actualUrl, expectedUrl string) {
-		t.Helper()
-		up := mustParseURL(actualUrl)
-		up.discoverBackendIPs = true
-		up.loadBalancingPolicy = "least_loaded"
-
-		up.discoverBackendAddrsIfNeeded()
-		pbus := up.bus.Load()
-		bus := pbus.bus
-
-		if len(bus) != 1 {
-			t.Fatalf("expected url list to be of size 1; got %d instead", len(bus))
-		}
-
-		got := bus[0].url.Host
-		if got != expectedUrl {
-			t.Fatalf(`expected url to be %q; got %q instead`, expectedUrl, bus[0].url.Host)
-		}
-	}
+func TestDiscoverBackendIPsWithEnableTCP6(t *testing.T) {
+	setTCP6EnabledForTest(t, true)
 
 	// Discover backendURL with SRV hostnames
-	customResolver := &fakeResolver{
-		Resolver: &net.Resolver{},
+	fr := newFakeResolver(
 		// SRV records must return hostname
 		// not an IP address
-		lookupSRVResults: map[string][]*net.SRV{
+		map[string][]*net.SRV{
 			"_vmselect._tcp.selectwithport.": {
 				{
 					Target: "vmselect.local",
@@ -878,7 +992,7 @@ func TestDiscoverBackendIPsWithIPV6(t *testing.T) {
 				},
 			},
 		},
-		lookupIPAddrResults: map[string][]net.IPAddr{
+		map[string][]net.IPAddr{
 			"vminsert.local": {
 				{
 					IP: net.ParseIP("10.0.10.13"),
@@ -890,21 +1004,149 @@ func TestDiscoverBackendIPsWithIPV6(t *testing.T) {
 				},
 			},
 		},
+	)
+	f := testBackendIPDiscovery
+	f(t, "http://srv+_vmselect._tcp.selectwithport.:8080", "vmselect.local:8080", fr)
+	f(t, "http://srv+_vmselect._tcp.selectwithport.:", "vmselect.local:8481", fr)
+	f(t, "http://srv+_vmselect._tcp.selectwoport.:8080", "vmselect.local:8080", fr)
+	f(t, "http://srv+_vmselect._tcp.selectwoport.", "vmselect.local:", fr)
+
+	f(t, "http://vminsert.local:8080", "10.0.10.13:8080", fr)
+	f(t, "http://vminsert.local", "10.0.10.13:", fr)
+	f(t, "http://ipv6.vminsert.local:8080", "[2607:f8b0:400a:80b::200e]:8080", fr)
+	f(t, "http://ipv6.vminsert.local", "[2607:f8b0:400a:80b::200e]:", fr)
+}
+
+func TestDiscoverBackendIPsWithoutEnableTCP6(t *testing.T) {
+	setTCP6EnabledForTest(t, false)
+
+	fr := newFakeResolver(nil,
+		map[string][]net.IPAddr{
+			"vminsert.local": {
+				{
+					IP: net.ParseIP("10.0.10.13"),
+				},
+				{
+					IP: net.ParseIP("2607:f8b0:400a:80b::200e"),
+				},
+			},
+		},
+	)
+	f := testBackendIPDiscovery
+	f(t, "http://vminsert.local:8080", "10.0.10.13:8080", fr)
+	f(t, "http://vminsert.local", "10.0.10.13:", fr)
+}
+
+func newFakeResolver(srvResults map[string][]*net.SRV, ipResults map[string][]net.IPAddr) *fakeResolver {
+	return &fakeResolver{
+		Resolver:            &net.Resolver{},
+		lookupSRVResults:    srvResults,
+		lookupIPAddrResults: ipResults,
 	}
+}
+
+func testBackendIPDiscovery(t *testing.T, actualURL, expectedHost string, fr *fakeResolver) {
+	t.Helper()
 	origResolver := netutil.Resolver
-	netutil.Resolver = customResolver
 	defer func() {
 		netutil.Resolver = origResolver
 	}()
-	f("http://srv+_vmselect._tcp.selectwithport.:8080", "vmselect.local:8080")
-	f("http://srv+_vmselect._tcp.selectwithport.:", "vmselect.local:8481")
-	f("http://srv+_vmselect._tcp.selectwoport.:8080", "vmselect.local:8080")
-	f("http://srv+_vmselect._tcp.selectwoport.", "vmselect.local:")
+	netutil.Resolver = fr
 
-	f("http://vminsert.local:8080", "10.0.10.13:8080")
-	f("http://vminsert.local", "10.0.10.13:")
-	f("http://ipv6.vminsert.local:8080", "[2607:f8b0:400a:80b::200e]:8080")
-	f("http://ipv6.vminsert.local", "[2607:f8b0:400a:80b::200e]:")
+	up := mustParseURL(actualURL)
+	up.discoverBackendIPs = true
+	up.loadBalancingPolicy = "least_loaded"
+
+	up.discoverBackendAddrsIfNeeded()
+	pbus := up.bus.Load()
+	bus := pbus.bus
+
+	if len(bus) != 1 {
+		t.Fatalf("expected url list to be of size 1; got %d instead", len(bus))
+	}
+	if got := bus[0].url.Host; got != expectedHost {
+		t.Fatalf(`expected url to be %q; got %q instead`, expectedHost, got)
+	}
+}
+
+func setTCP6EnabledForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	originalValue := netutil.TCP6Enabled()
+	if err := flag.Set("enableTCP6", strconv.FormatBool(enabled)); err != nil {
+		t.Fatalf("cannot set -enableTCP6=%t: %s", enabled, err)
+	}
+	t.Cleanup(func() {
+		if err := flag.Set("enableTCP6", strconv.FormatBool(originalValue)); err != nil {
+			t.Fatalf("cannot restore -enableTCP6=%t: %s", originalValue, err)
+		}
+	})
+}
+
+func TestLogRequest(t *testing.T) {
+	ui := &UserInfo{AccessLog: &AccessLog{}}
+
+	testOutput := &bytes.Buffer{}
+	logger.SetOutputForTests(testOutput)
+	defer logger.ResetOutputForTest()
+
+	req, err := http.NewRequest("GET", "http://localhost:8080/select/0/prometheus", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	req.Header.Set("AccountID", "2")
+	req.Header.Add("AccountID", "3") // we log the 1st value only. redundant case to guard against future code changes, which may cause the test to fail.
+	req.Header.Set("Empty-Value-Header", "")
+
+	f := func(user string, status int, duration time.Duration, expectedLog string) {
+		t.Helper()
+
+		testOutput.Reset()
+		ui.logRequest(req, user, status, duration)
+
+		got := testOutput.String()
+		if expectedLog == "" && got != "" {
+			t.Fatalf("expected empty log, got %q", got)
+		}
+		if !strings.Contains(got, expectedLog) {
+			t.Fatalf("output \n%q \nshould contain \n%q", testOutput.String(), expectedLog)
+		}
+	}
+
+	f("foo", 200, 10*time.Millisecond, `access_log request_host="localhost:8080" request_uri="" status_code=200 remote_addr="" user_agent="" referer="" duration_ms=10 username="foo"`)
+	f("foo", 404, time.Second, `access_log request_host="localhost:8080" request_uri="" status_code=404 remote_addr="" user_agent="" referer="" duration_ms=1000 username="foo"`)
+
+	ui.AccessLog.Filters = &AccessLogFilters{SkipStatusCodes: []int{200}}
+	f("foo", 200, 10*time.Millisecond, ``)
+	f("foo", 404, 10*time.Millisecond, `access_log request_host="localhost:8080" request_uri="" status_code=404 remote_addr="" user_agent="" referer="" duration_ms=10 username="foo"`)
+
+	ui.AccessLog.Headers = []string{"AccountID", "Non-Existing-Header", "Empty-Value-Header"}
+	f("foo", 404, 10*time.Millisecond, `access_log request_host="localhost:8080" request_uri="" status_code=404 remote_addr="" user_agent="" referer="" duration_ms=10 username="foo" headers.AccountID="2"`)
+}
+
+func TestGetFirstAvailableBackend(t *testing.T) {
+	f := func(broken []bool, expectedIdx int) {
+		t.Helper()
+		bus := make([]*backendURL, len(broken))
+		for i := range broken {
+			bus[i] = &backendURL{
+				url: &url.URL{Host: fmt.Sprintf("server-%d", i)},
+			}
+			bus[i].broken.Store(broken[i])
+		}
+		bu := getFirstAvailableBackendURL(bus)
+		if bu == nil {
+			t.Fatalf("unexpected nil backend")
+		}
+		if bu.url.Host != fmt.Sprintf("server-%d", expectedIdx) {
+			t.Fatalf("unexpected backend, expected server-%d, got %s", expectedIdx, bu.url.Host)
+		}
+	}
+
+	f([]bool{false, false, false}, 0)
+	f([]bool{true, true, false}, 2)
+	// all backend are broken, then return the first one.
+	f([]bool{true, true, true}, 0)
+	f([]bool{true}, 0)
 
 }
 
@@ -961,10 +1203,6 @@ func mustParseURLs(us []string) *URLPrefix {
 	up.bus.Store(bus)
 	up.busOriginal = urls
 	return up
-}
-
-func intp(n int) *int {
-	return &n
 }
 
 func mustNewRegex(s string) *Regex {

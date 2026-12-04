@@ -3,10 +3,12 @@ package storage
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"regexp"
 	"sort"
+	"sync"
 	"testing"
 	"testing/quick"
 	"time"
@@ -17,11 +19,11 @@ import (
 
 func TestSearchQueryMarshalUnmarshal(t *testing.T) {
 	rnd := rand.New(rand.NewSource(0))
-	typ := reflect.TypeOf(&SearchQuery{})
+	typ := reflect.TypeFor[*SearchQuery]()
 	var buf []byte
 	var sq2 SearchQuery
 
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		v, ok := quick.Value(typ, rnd)
 		if !ok {
 			t.Fatalf("cannot create random SearchQuery via testing/quick.Value")
@@ -31,7 +33,12 @@ func TestSearchQueryMarshalUnmarshal(t *testing.T) {
 			// Skip nil sq1.
 			continue
 		}
-		buf = sq1.Marshal(buf[:0])
+		tt := TenantToken{
+			AccountID: sq1.AccountID,
+			ProjectID: sq1.ProjectID,
+		}
+		buf = tt.Marshal(buf[:0])
+		buf = sq1.MarshalWithoutTenant(buf)
 
 		tail, err := sq2.Unmarshal(buf)
 		if err != nil {
@@ -39,6 +46,12 @@ func TestSearchQueryMarshalUnmarshal(t *testing.T) {
 		}
 		if len(tail) > 0 {
 			t.Fatalf("unexpected tail left after SearchQuery unmarshaling; tail (len=%d): %q", len(tail), tail)
+		}
+		if sq2.AccountID != sq1.AccountID {
+			t.Fatalf("unexpected AccountID; got %d; want %d", sq2.AccountID, sq1.AccountID)
+		}
+		if sq2.ProjectID != sq1.ProjectID {
+			t.Fatalf("unexpected ProjectID; got %d; want %d", sq2.ProjectID, sq1.ProjectID)
 		}
 		if sq1.MinTimestamp != sq2.MinTimestamp {
 			t.Fatalf("unexpected MinTimestamp; got %d; want %d", sq2.MinTimestamp, sq1.MinTimestamp)
@@ -92,8 +105,8 @@ func TestSearch(t *testing.T) {
 	startTimestamp := timestampFromTime(time.Now())
 	startTimestamp -= startTimestamp % (1e3 * 60 * 30)
 	blockRowsCount := 0
-	for i := 0; i < rowsCount; i++ {
-		mn.MetricGroup = []byte(fmt.Sprintf("metric_%d", i%metricGroupsCount))
+	for i := range int(rowsCount) {
+		mn.MetricGroup = fmt.Appendf(nil, "metric_%d", i%metricGroupsCount)
 
 		mr := &mrs[i]
 		mr.MetricNameRaw = mn.marshalRaw(nil)
@@ -124,13 +137,13 @@ func TestSearch(t *testing.T) {
 
 	t.Run("concurrent", func(t *testing.T) {
 		ch := make(chan error, 3)
-		for i := 0; i < cap(ch); i++ {
+		for range cap(ch) {
 			go func() {
 				ch <- testSearchInternal(st, tr, mrs)
 			}()
 		}
 		var firstError error
-		for i := 0; i < cap(ch); i++ {
+		for range cap(ch) {
 			select {
 			case err := <-ch:
 				if err != nil && firstError == nil {
@@ -164,7 +177,9 @@ func TestSearch_VariousTimeRanges(t *testing.T) {
 			mrs[i].Value = float64(i)
 		}
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
@@ -177,8 +192,69 @@ func TestSearch_VariousTimeRanges(t *testing.T) {
 	testStorageOpOnVariousTimeRanges(t, f)
 }
 
+// TestStorageAddFlushSearchDataConcurrently verifies that concurrent goroutines
+// can read their own writes.
+//
+// This test focuses on reading the data. For reading the index see
+// TestStorageAddFlushSearchMetricNamesConcurrently in storage_test.go.
+func TestStorageAddFlushSearchDataConcurrently(t *testing.T) {
+	defer testRemoveAll(t)
+
+	s := MustOpenStorage(t.Name(), OpenOptions{})
+	defer s.MustClose()
+
+	const numMetrics = 100
+	f := func(workerID int, tr TimeRange) error {
+		mrs := make([]MetricRow, numMetrics)
+		step := (tr.MaxTimestamp - tr.MinTimestamp) / int64(numMetrics)
+		for i := range numMetrics {
+			name := fmt.Sprintf("metric_%04d_%04d", workerID, i)
+			mn := MetricName{MetricGroup: []byte(name)}
+			mrs[i].MetricNameRaw = mn.marshalRaw(nil)
+			mrs[i].Timestamp = tr.MinTimestamp + int64(i)*step
+			mrs[i].Value = float64(i)
+		}
+
+		s.AddRows(mrs, defaultPrecisionBits)
+		s.DebugFlush()
+
+		tfs := NewTagFilters()
+		re := fmt.Sprintf(`metric_%04d.*`, workerID)
+		if err := tfs.Add(nil, []byte(re), false, true); err != nil {
+			return fmt.Errorf("tfs.Add(%q) failed unexpectedly: %w", re, err)
+		}
+		return testAssertSearchResult(s, tr, tfs, mrs)
+	}
+
+	const concurrency = 20
+	var wg sync.WaitGroup
+	errs := make([]error, concurrency)
+	for workerID := range concurrency {
+		wg.Go(func() {
+			for m := time.Month(1); m <= 12; m++ {
+				tr := TimeRange{
+					MinTimestamp: time.Date(2025, m, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+					MaxTimestamp: time.Date(2025, m+1, 0, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+				}
+				err := f(workerID, tr)
+				if err != nil {
+					errs[workerID] = fmt.Errorf("worker %d failed on tr=%v: %w", workerID, &tr, err)
+					break
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			t.Errorf("%s", err)
+		}
+	}
+}
+
 func testSearchInternal(s *Storage, tr TimeRange, mrs []MetricRow) error {
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		// Prepare TagFilters for search.
 		tfs := NewTagFilters()
 		metricGroupRe := fmt.Sprintf(`metric_\d*%d%d`, i, i)
@@ -224,9 +300,10 @@ func testAssertSearchResult(st *Storage, tr TimeRange, tfs *TagFilters, want []M
 	}
 
 	var s Search
-	s.Init(nil, st, []*TagFilters{tfs}, tr, 1e5, noDeadline)
+	s.Init(noDeadlineContext, nil, st, []*TagFilters{tfs}, tr, 1e5)
+	defer s.MustClose()
 	var mbs []metricBlock
-	for s.NextMetricBlock() {
+	for s.NextMetricBlock(noDeadlineContext) {
 		var b Block
 		s.MetricBlockRef.BlockRef.MustReadBlock(&b)
 
@@ -238,7 +315,6 @@ func testAssertSearchResult(st *Storage, tr TimeRange, tfs *TagFilters, want []M
 	if err := s.Error(); err != nil {
 		return fmt.Errorf("search error: %w", err)
 	}
-	s.MustClose()
 
 	var got []MetricRow
 	var mn MetricName

@@ -4,6 +4,8 @@ import (
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
 )
 
 func TestGetRowsDiff(t *testing.T) {
@@ -377,7 +379,7 @@ cassandra_token_ownership_ratio 78.9`, &Rows{
 		}},
 	})
 
-	// Exemplars - see https://github.com/OpenObservability/OpenMetrics/blob/master/OpenMetrics.md#exemplars-1
+	// Exemplars - see https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md#exemplars
 	f(`foo_bucket{le="10",a="#b"} 17 # {trace_id="oHg5SJ#YRHA0"} 9.8 1520879607.789
 	   abc 123 456 # foobar
 	   foo   344#bar`, &Rows{
@@ -409,7 +411,7 @@ cassandra_token_ownership_ratio 78.9`, &Rows{
 	})
 
 	// "Infinity" word - this has been added in OpenMetrics.
-	// See https://github.com/OpenObservability/OpenMetrics/blob/master/OpenMetrics.md
+	// See https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md
 	// Checks for https://github.com/VictoriaMetrics/VictoriaMetrics/issues/924
 	inf := math.Inf(1)
 	f(`
@@ -733,6 +735,39 @@ func TestParseMetadataLineSuccess(t *testing.T) {
 			},
 		},
 	})
+	// OpenMetrics types: info, gaugehistogram, stateset, unknown
+	f(`# TYPE dovecot_build info`, []Metadata{}, &MetadataRows{
+		Rows: []Metadata{
+			{
+				Metric: "dovecot_build",
+				Type:   prompb.MetricTypeInfo,
+			},
+		},
+	})
+	f(`# TYPE request_duration_seconds gaugehistogram`, []Metadata{}, &MetadataRows{
+		Rows: []Metadata{
+			{
+				Metric: "request_duration_seconds",
+				Type:   prompb.MetricTypeGaugeHistogram,
+			},
+		},
+	})
+	f(`# TYPE http_request_stateset stateset`, []Metadata{}, &MetadataRows{
+		Rows: []Metadata{
+			{
+				Metric: "http_request_stateset",
+				Type:   prompb.MetricTypeStateset,
+			},
+		},
+	})
+	f(`# TYPE some_metric unknown`, []Metadata{}, &MetadataRows{
+		Rows: []Metadata{
+			{
+				Metric: "some_metric",
+				Type:   prompb.MetricTypeUnknown,
+			},
+		},
+	})
 	// override the type
 	f(`# TYPE cassandra_token_ownership_ratio counter`, []Metadata{
 		{
@@ -898,7 +933,7 @@ cassandra_token_ownership_ratio 78.9
 		}},
 	}, &MetadataRows{})
 
-	// Exemplars - see https://github.com/OpenObservability/OpenMetrics/blob/master/OpenMetrics.md#exemplars-1
+	// Exemplars - see https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md#exemplars
 	f(`foo_bucket{le="10",a="#b"} 17 # {trace_id="oHg5SJ#YRHA0"} 9.8 1520879607.789
 	   abc 123 456 # foobar
 	   foo   344#bar`, &Rows{
@@ -930,7 +965,7 @@ cassandra_token_ownership_ratio 78.9
 	}, &MetadataRows{})
 
 	// "Infinity" word - this has been added in OpenMetrics.
-	// See https://github.com/OpenObservability/OpenMetrics/blob/master/OpenMetrics.md
+	// See https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md
 	// Checks for https://github.com/VictoriaMetrics/VictoriaMetrics/issues/924
 	inf := math.Inf(1)
 	f(`

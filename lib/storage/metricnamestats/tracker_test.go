@@ -50,7 +50,6 @@ func TestMetricsTracker(t *testing.T) {
 		var got StatsResult
 		if qo.isTenantEmpty {
 			got = mt.GetStats(qo.limit, qo.lte, qo.matchPattern)
-			got.sort()
 			got.DeduplicateMergeRecords()
 		} else {
 			got = mt.GetStatsForTenant(qo.accountID, qo.projectID, qo.limit, qo.lte, qo.matchPattern)
@@ -66,7 +65,6 @@ func TestMetricsTracker(t *testing.T) {
 		}
 		if qo.isTenantEmpty {
 			got = loadedUmt.GetStats(qo.limit, qo.lte, qo.matchPattern)
-			got.sort()
 			got.DeduplicateMergeRecords()
 		} else {
 			got = loadedUmt.GetStatsForTenant(qo.accountID, qo.projectID, qo.limit, qo.lte, qo.matchPattern)
@@ -191,9 +189,7 @@ func TestMetricsTrackerConcurrent(t *testing.T) {
 
 		var wg sync.WaitGroup
 		for range concurrency {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for _, op := range ops {
 					switch op.o {
 					case 'i':
@@ -202,7 +198,7 @@ func TestMetricsTrackerConcurrent(t *testing.T) {
 						umt.RegisterQueryRequest(0, 0, []byte(op.mg))
 					}
 				}
-			}()
+			})
 		}
 		wg.Wait()
 

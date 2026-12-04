@@ -1,10 +1,8 @@
 ---
-weight: 5
+weight: 16
 title: Setup vmgateway - Multi-Tenant Access with Grafana & OIDC
-menu:
-  docs:
-    parent: guides
-    weight: 5
+description: "Configure vmgateway with Grafana and OpenID Connect for authenticated, multi-tenant access to VictoriaMetrics data."
+menu: false
 tags:
   - metrics
   - guide

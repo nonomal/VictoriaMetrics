@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"container/heap"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,13 +13,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
+	"github.com/VictoriaMetrics/fastcache"
 	"github.com/VictoriaMetrics/metricsql"
 	"github.com/cespare/xxhash/v2"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/atomicutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fasttime"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
@@ -27,24 +29,13 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/mergeset"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/slicesutil"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/storage/metricnamestats"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/uint64set"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/workingsetcache"
 )
 
 const (
 	// Prefix for MetricName->TSID entries.
-	//
-	// This index is used only when -disablePerDayIndex flag is set.
-	//
-	// Otherwise, this index is substituted with nsPrefixDateMetricNameToTSID,
-	// since the MetricName->TSID index may require big amounts of memory for
-	// indexdb/dataBlocks cache when it grows big on the configured retention
-	// under high churn rate (e.g. when new time series are constantly
-	// registered).
-	//
-	// It is much more efficient from memory usage PoV to query per-day MetricName->TSID index
-	// (aka nsPrefixDateMetricNameToTSID) when the TSID must be obtained for the given MetricName
-	// during data ingestion under high churn rate and big retention.
-	//
 	nsPrefixMetricNameToTSID = 0
 
 	// Prefix for Tag->MetricID entries.
@@ -52,6 +43,10 @@ const (
 
 	// Prefix for MetricID->TSID entries.
 	nsPrefixMetricIDToTSID = 2
+
+	// TODO(@rtm0): Add nsPrefixMetricID and use it in is.HasMetricID instead
+	// of nsPrefixMetricIDToTSID. This can potentially improve the ingestion
+	// and block cache utilization when the per-day index is disabled.
 
 	// Prefix for MetricID->MetricName entries.
 	nsPrefixMetricIDToMetricName = 3
@@ -67,15 +62,18 @@ const (
 
 	// Prefix for (Date,MetricName)->TSID entries.
 	nsPrefixDateMetricNameToTSID = 7
+
+	// Prefix for (Date,MetricID)->TSID entries.
+	nsPrefixDateMetricIDToTSID = 8
+
+	// Prefix for (Date,MetricID)->MetricName entries.
+	nsPrefixDateMetricIDToMetricName = 9
 )
 
 // indexDB represents an index db.
 type indexDB struct {
 	// The number of calls for date range searches.
 	dateRangeSearchCalls atomic.Uint64
-
-	// The number of hits for date range searches.
-	dateRangeSearchHits atomic.Uint64
 
 	// The number of calls for global search.
 	globalSearchCalls atomic.Uint64
@@ -97,7 +95,7 @@ type indexDB struct {
 	// legacy indexDBs, since these indexDBs are readonly.
 	// This field cannot be used for the partition indexDBs, since they may receive data
 	// with bigger timestamps at any time.
-	legacyMinMissingTimestampByKey map[string]int64
+	legacyMinMissingTimestampByKey map[TenantToken]int64
 	// protects legacyMinMissingTimestampByKey
 	legacyMinMissingTimestampByKeyLock sync.Mutex
 
@@ -124,7 +122,7 @@ type indexDB struct {
 
 	// Cache for (date, tagFilter) -> loopsCount, which is used for reducing
 	// the amount of work when matching a set of filters.
-	loopsPerDateTagFilterCache *lrucache.Cache
+	loopsPerDateTagFilterCache *workingsetcache.Cache
 
 	// A cache that stores metricIDs that have been added to the index.
 	// The cache is not populated on startup nor does it store a complete set of
@@ -162,9 +160,7 @@ func getTagFiltersCacheSize() uint64 {
 	return maxTagFiltersCacheSize
 }
 
-func getTagFiltersLoopsCacheSize() uint64 {
-	return uint64(float64(memory.Allowed()) / 128)
-}
+var maxMetricIDsForDirectLabelsLookup int = 100e3
 
 func mustOpenIndexDB(id uint64, tr TimeRange, name, path string, s *Storage, isReadOnly *atomic.Bool, noRegisterNewSeries bool) *indexDB {
 	if s == nil {
@@ -172,16 +168,16 @@ func mustOpenIndexDB(id uint64, tr TimeRange, name, path string, s *Storage, isR
 	}
 
 	tfssCache := lrucache.NewCache(getTagFiltersCacheSize)
-	tb := mergeset.MustOpenTable(path, dataFlushInterval, tfssCache.Reset, mergeTagToMetricIDsRows, isReadOnly)
+	tb := mergeset.MustOpenTable(path, dataFlushInterval, tfssCache.Reset, 0, mergeTagToMetricIDsRows, isReadOnly)
 	db := &indexDB{
-		legacyMinMissingTimestampByKey: make(map[string]int64),
+		legacyMinMissingTimestampByKey: make(map[TenantToken]int64),
 		id:                             id,
 		tr:                             tr,
 		name:                           name,
 		tb:                             tb,
 		s:                              s,
 		tagFiltersToMetricIDsCache:     tfssCache,
-		loopsPerDateTagFilterCache:     lrucache.NewCache(getTagFiltersLoopsCacheSize),
+		loopsPerDateTagFilterCache:     workingsetcache.New(memory.Allowed() / 128),
 		metricIDCache:                  newMetricIDCache(),
 		dateMetricIDCache:              newDateMetricIDCache(),
 	}
@@ -189,8 +185,6 @@ func mustOpenIndexDB(id uint64, tr TimeRange, name, path string, s *Storage, isR
 	db.mustLoadDeletedMetricIDs()
 	return db
 }
-
-const noDeadline = 1<<64 - 1
 
 // IndexDBMetrics contains essential metrics for indexDB.
 type IndexDBMetrics struct {
@@ -200,6 +194,13 @@ type IndexDBMetrics struct {
 	TagFiltersToMetricIDsCacheRequests     uint64
 	TagFiltersToMetricIDsCacheMisses       uint64
 	TagFiltersToMetricIDsCacheResets       uint64
+
+	LoopsPerDateTagFilterCacheMode         uint64
+	LoopsPerDateTagFilterCacheSize         uint64
+	LoopsPerDateTagFilterCacheSizeBytes    uint64
+	LoopsPerDateTagFilterCacheSizeMaxBytes uint64
+	LoopsPerDateTagFilterCacheRequests     uint64
+	LoopsPerDateTagFilterCacheMisses       uint64
 
 	MetricIDCacheSize           uint64
 	MetricIDCacheSizeBytes      uint64
@@ -219,7 +220,6 @@ type IndexDBMetrics struct {
 	RecentHourMetricIDsSearchHits  uint64
 
 	DateRangeSearchCalls uint64
-	DateRangeSearchHits  uint64
 	GlobalSearchCalls    uint64
 
 	MissingTSIDsForMetricID       uint64
@@ -245,20 +245,33 @@ func (db *indexDB) UpdateMetrics(m *IndexDBMetrics) {
 	m.CompositeFilterSuccessConversions = compositeFilterSuccessConversions.Load()
 	m.CompositeFilterMissingConversions = compositeFilterMissingConversions.Load()
 
-	// Report only once and either for the first met indexDB instance or whose
-	// tagFiltersCache is utilized the most.
-	//
-	// In case of tagFiltersCache, use TagFiltersToMetricIDsCacheRequests as an
-	// indicator that this is the first indexDB instance whose metrics are being
-	// collected because this cache may be reset too often.
+	// aggregate per-indexdb metrics
+	// counters must be summed
+	// while gauges could only use max value
+
+	// Report only once and for either the first met indexDB instance or whose
+	// tagFiltersToMetricIDsCache is utilized the most.
 	if m.TagFiltersToMetricIDsCacheRequests == 0 || db.tagFiltersToMetricIDsCache.SizeBytes() > m.TagFiltersToMetricIDsCacheSizeBytes {
 		m.TagFiltersToMetricIDsCacheSize = uint64(db.tagFiltersToMetricIDsCache.Len())
 		m.TagFiltersToMetricIDsCacheSizeBytes = db.tagFiltersToMetricIDsCache.SizeBytes()
 		m.TagFiltersToMetricIDsCacheSizeMaxBytes = db.tagFiltersToMetricIDsCache.SizeMaxBytes()
-		m.TagFiltersToMetricIDsCacheRequests = db.tagFiltersToMetricIDsCache.Requests()
-		m.TagFiltersToMetricIDsCacheMisses = db.tagFiltersToMetricIDsCache.Misses()
-		m.TagFiltersToMetricIDsCacheResets = db.tagFiltersToMetricIDsCache.Resets()
 	}
+	m.TagFiltersToMetricIDsCacheRequests += db.tagFiltersToMetricIDsCache.Requests()
+	m.TagFiltersToMetricIDsCacheMisses += db.tagFiltersToMetricIDsCache.Misses()
+	m.TagFiltersToMetricIDsCacheResets += db.tagFiltersToMetricIDsCache.Resets()
+
+	// Report only once and for either the first met indexDB instance or whose
+	// loopsPerDateTagFilterCache is utilized the most.
+	var cs fastcache.Stats
+	db.loopsPerDateTagFilterCache.UpdateStats(&cs)
+	if cs.BytesSize > m.LoopsPerDateTagFilterCacheSizeBytes {
+		m.LoopsPerDateTagFilterCacheMode = db.loopsPerDateTagFilterCache.Mode()
+		m.LoopsPerDateTagFilterCacheSize = cs.EntriesCount
+		m.LoopsPerDateTagFilterCacheSizeBytes = cs.BytesSize
+		m.LoopsPerDateTagFilterCacheSizeMaxBytes = cs.MaxBytesSize
+	}
+	m.LoopsPerDateTagFilterCacheRequests += cs.GetCalls
+	m.LoopsPerDateTagFilterCacheMisses += cs.Misses
 
 	// Report only once and for either the first met indexDB instance or whose
 	// metricIDCache is utilized the most.
@@ -266,9 +279,9 @@ func (db *indexDB) UpdateMetrics(m *IndexDBMetrics) {
 	if m.MetricIDCacheSizeBytes == 0 || mcs.SizeBytes > m.MetricIDCacheSizeBytes {
 		m.MetricIDCacheSize = mcs.Size
 		m.MetricIDCacheSizeBytes = mcs.SizeBytes
-		m.MetricIDCacheSyncsCount = mcs.SyncsCount
-		m.MetricIDCacheRotationsCount = mcs.RotationsCount
 	}
+	m.MetricIDCacheSyncsCount += mcs.SyncsCount
+	m.MetricIDCacheRotationsCount += mcs.RotationsCount
 
 	// Report only once and for either the first met indexDB instance or whose
 	// dateMetricIDCache is utilized the most.
@@ -276,12 +289,11 @@ func (db *indexDB) UpdateMetrics(m *IndexDBMetrics) {
 	if m.DateMetricIDCacheSizeBytes == 0 || dmcs.SizeBytes > m.DateMetricIDCacheSizeBytes {
 		m.DateMetricIDCacheSize = dmcs.Size
 		m.DateMetricIDCacheSizeBytes = dmcs.SizeBytes
-		m.DateMetricIDCacheSyncsCount = dmcs.SyncsCount
-		m.DateMetricIDCacheRotationsCount = dmcs.RotationsCount
 	}
+	m.DateMetricIDCacheSyncsCount += dmcs.SyncsCount
+	m.DateMetricIDCacheRotationsCount += dmcs.RotationsCount
 
 	m.DateRangeSearchCalls += db.dateRangeSearchCalls.Load()
-	m.DateRangeSearchHits += db.dateRangeSearchHits.Load()
 	m.GlobalSearchCalls += db.globalSearchCalls.Load()
 
 	m.MissingTSIDsForMetricID += db.missingTSIDsForMetricID.Load()
@@ -298,7 +310,7 @@ func (db *indexDB) MustClose() {
 
 	// Free space occupied by caches owned by db.
 	db.tagFiltersToMetricIDsCache.MustStop()
-	db.loopsPerDateTagFilterCache.MustStop()
+	db.loopsPerDateTagFilterCache.Stop()
 	db.metricIDCache.MustStop()
 	db.dateMetricIDCache.MustStop()
 
@@ -309,64 +321,42 @@ func (db *indexDB) MustClose() {
 }
 
 // getMetricIDsFromTagFiltersCache retrieves the set of metricIDs that
-// correspond to the given (tffs, tr) key.
+// correspond to the given (tffs, date) key.
 //
-// The caller must convert the (tfss, tr) to a byte slice and use it as the key
+// The caller must convert the (tfss, date) to a byte slice and use it as the key
 // when calling this method (see marshalTagFiltersKey()).
 //
 // The caller must not modify the set of metricIDs returned by this method.
 func (db *indexDB) getMetricIDsFromTagFiltersCache(qt *querytracer.Tracer, key []byte) (*uint64set.Set, bool) {
-	qt.Printf("search for metricIDs in tag filters cache")
+	qt.Printf("get metricIDs from tagFiltersToMetricIDs cache")
 	v := db.tagFiltersToMetricIDsCache.GetEntry(bytesutil.ToUnsafeString(key))
 	if v == nil {
 		qt.Printf("cache miss")
 		return nil, false
 	}
 	metricIDs := v.(*uint64set.Set)
-	qt.Printf("found %d metricIDs in cache", metricIDs.Len())
+	qt.Printf("got %d metricIDs from tagFiltersToMetricIDs cache", metricIDs.Len())
 	return metricIDs, true
 }
 
 // putMetricIDsToTagFiltersCache stores the set of metricIDs that
-// correspond to the given (tffs, tr) key into the cache.
+// correspond to the given (tffs, date) key into the cache.
 //
-// The caller must convert the (tfss, tr) to a byte slice and use it as the key
+// The caller must convert the (tfss, date) to a byte slice and use it as the key
 // when calling this method (see marshalTagFiltersKey()).
 //
 // The caller must not modify the set of metricIDs after calling this method.
 func (db *indexDB) putMetricIDsToTagFiltersCache(qt *querytracer.Tracer, metricIDs *uint64set.Set, key []byte) {
-	qt.Printf("put %d metricIDs in cache", metricIDs.Len())
+	qt.Printf("store %d metricIDs in tagFiltersToMetricIDs cache", metricIDs.Len())
 	db.tagFiltersToMetricIDsCache.PutEntry(string(key), metricIDs)
-	qt.Printf("stored %d metricIDs into cache", metricIDs.Len())
+	qt.Printf("stored %d metricIDs in tagFiltersToMetricIDs cache", metricIDs.Len())
 }
 
-func (db *indexDB) getFromMetricIDCache(dst *TSID, metricID uint64) error {
-	// There is no need in checking for deleted metricIDs here, since they
-	// must be checked by the caller.
-	buf := (*[unsafe.Sizeof(*dst)]byte)(unsafe.Pointer(dst))
-	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
-	tmp := db.s.metricIDCache.Get(buf[:0], key[:])
-	if len(tmp) == 0 {
-		// The TSID for the given metricID wasn't found in the cache.
-		return io.EOF
-	}
-	if &tmp[0] != &buf[0] || len(tmp) != len(buf) {
-		return fmt.Errorf("corrupted MetricID->TSID cache: unexpected size for metricID=%d value; got %d bytes; want %d bytes", metricID, len(tmp), len(buf))
-	}
-	return nil
-}
-
-func (db *indexDB) putToMetricIDCache(metricID uint64, tsid *TSID) {
-	buf := (*[unsafe.Sizeof(*tsid)]byte)(unsafe.Pointer(tsid))
-	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
-	db.s.metricIDCache.Set(key[:], buf[:])
-}
-
-func marshalTagFiltersKey(dst []byte, tfss []*TagFilters, tr TimeRange) []byte {
-	// Round start and end times to per-day granularity according to per-day inverted index.
-	startDate, endDate := tr.DateRange()
-	dst = encoding.MarshalUint64(dst, startDate)
-	dst = encoding.MarshalUint64(dst, endDate)
+func (db *indexDB) marshalTagFiltersKey(dst []byte, tfss []*TagFilters, date uint64) []byte {
+	// Prefix the key with the number of cache resets, so metricIDs found
+	// before a reset aren't returned to searches started after it.
+	dst = encoding.MarshalUint64(dst, db.tagFiltersToMetricIDsCache.Resets())
+	dst = encoding.MarshalUint64(dst, date)
 	for _, tfs := range tfss {
 		dst = append(dst, 0) // separator between tfs groups.
 		for i := range tfs.tfs {
@@ -381,17 +371,14 @@ type indexSearch struct {
 	ts mergeset.TableSearch
 	kb bytesutil.ByteBuffer
 	mp tagToMetricIDsRowParser
-
-	// deadline in unix timestamp seconds for the given search.
-	deadline uint64
 }
 
 // getIndexSearch returns an indexSearch with default configuration
-func (db *indexDB) getIndexSearch(deadline uint64) *indexSearch {
-	return db.getIndexSearchInternal(deadline, false)
+func (db *indexDB) getIndexSearch() *indexSearch {
+	return db.getIndexSearchInternal(false)
 }
 
-func (db *indexDB) getIndexSearchInternal(deadline uint64, sparse bool) *indexSearch {
+func (db *indexDB) getIndexSearchInternal(sparse bool) *indexSearch {
 	v := db.indexSearchPool.Get()
 	if v == nil {
 		v = &indexSearch{
@@ -400,7 +387,6 @@ func (db *indexDB) getIndexSearchInternal(deadline uint64, sparse bool) *indexSe
 	}
 	is := v.(*indexSearch)
 	is.ts.Init(db.tb, sparse)
-	is.deadline = deadline
 	return is
 }
 
@@ -408,7 +394,6 @@ func (db *indexDB) putIndexSearch(is *indexSearch) {
 	is.ts.MustClose()
 	is.kb.Reset()
 	is.mp.Reset()
-	is.deadline = 0
 
 	db.indexSearchPool.Put(is)
 }
@@ -434,23 +419,22 @@ func (db *indexDB) createGlobalIndexes(tsid *TSID, mn *MetricName) {
 		logger.Panicf("BUG: registration of new series is disabled for indexDB %q", db.name)
 	}
 
+	if !db.s.disablePerDayIndex {
+		return
+	}
+
 	// Add new metricID to cache.
 	db.metricIDCache.Set(tsid.MetricID)
 
 	ii := getIndexItems()
 	defer putIndexItems(ii)
 
-	if db.s.disablePerDayIndex {
-		// Create metricName -> TSID entry.
-		// This index is used for searching a TSID by metric name during data
-		// ingestion or metric name registration when -disablePerDayIndex flag
-		// is set.
-		ii.B = marshalCommonPrefix(ii.B, nsPrefixMetricNameToTSID)
-		ii.B = mn.Marshal(ii.B)
-		ii.B = append(ii.B, kvSeparatorChar)
-		ii.B = tsid.Marshal(ii.B)
-		ii.Next()
-	}
+	// Create metricName -> TSID entry.
+	ii.B = marshalCommonPrefix(ii.B, nsPrefixMetricNameToTSID)
+	ii.B = mn.Marshal(ii.B)
+	ii.B = append(ii.B, kvSeparatorChar)
+	ii.B = tsid.Marshal(ii.B)
+	ii.Next()
 
 	// Create metricID -> metricName entry.
 	ii.B = marshalCommonPrefix(ii.B, nsPrefixMetricIDToMetricName)
@@ -506,48 +490,134 @@ func putIndexItems(ii *indexItems) {
 
 var indexItemsPool sync.Pool
 
+// containsTimeRange checks whether indexDB might have entries within the given
+// time range. If so, the function will return true and the part of the original
+// time range it might have entries for. Otherwise, it will return false and the
+// unchanged original time range.
+func (db *indexDB) containsTimeRange(tr TimeRange) (bool, TimeRange) {
+	if tr.MinTimestamp > tr.MaxTimestamp {
+		return false, tr
+	}
+
+	if !db.tr.overlapsWith(tr) {
+		return false, tr
+	}
+
+	if db.s.disablePerDayIndex {
+		return true, globalIndexTimeRange
+	}
+
+	if !db.legacyContainsTimeRange(tr) {
+		return false, tr
+	}
+
+	if tr.MinTimestamp < db.tr.MinTimestamp {
+		tr.MinTimestamp = db.tr.MinTimestamp
+	}
+	if tr.MaxTimestamp > db.tr.MaxTimestamp {
+		tr.MaxTimestamp = db.tr.MaxTimestamp
+	}
+
+	return true, tr
+}
+
+// containsDate checks whether indexDB might have entries for the given date.
+// If so, the function will return true along with the date adjusted based on
+// whether per-day index is disabled. Otherwise, it will return false and the
+// unchanged original date.
+func (db *indexDB) containsDate(date uint64) (bool, uint64) {
+	tr := TimeRange{
+		MinTimestamp: int64(date) * msecPerDay,
+		MaxTimestamp: int64(date+1)*msecPerDay - 1,
+	}
+	ok, tr := db.containsTimeRange(tr)
+	if !ok {
+		return false, date
+	}
+
+	if tr == globalIndexTimeRange {
+		date = globalIndexDate
+	}
+	return true, date
+}
+
+// perDaySearchConcurrencyLimitCh is used to limit the number of concurrent
+// searches in per-day index. The limit is shared across all indexDB methods
+// as well as across all indexDB instances. This should reduce cpu and memory
+// utilization for queries with long time ranges.
+//
+// TODO(@rtm0): Use the value of -search.maxConcurrentRequests flag. See
+// https://github.com/VictoriaMetrics/VictoriaMetrics/pull/11787#discussion_r4398615648
+var perDaySearchConcurrencyLimitCh = make(chan struct{}, 2*cgroup.AvailableCPUs())
+
+func beginConcurrentPerDaySearch(ctx context.Context) bool {
+	select {
+	case perDaySearchConcurrencyLimitCh <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func endConcurrentPerDaySearch() {
+	<-perDaySearchConcurrencyLimitCh
+}
+
 // SearchLabelNames returns all the label names, which match the given tfss on
 // the given tr.
-func (db *indexDB) SearchLabelNames(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int, deadline uint64) (map[string]struct{}, error) {
-	qt = qt.NewChild("search for label names: filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", tfss, &tr, maxLabelNames, maxMetrics)
+func (db *indexDB) SearchLabelNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int) (map[string]struct{}, error) {
+	qt = qt.NewChild("search label names: filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", tfss, &tr, maxLabelNames, maxMetrics)
 	defer qt.Done()
 
-	is := db.getIndexSearch(deadline)
-	lns, err := is.searchLabelNamesWithFiltersOnTimeRange(qt, tfss, tr, maxLabelNames, maxMetrics)
-	db.putIndexSearch(is)
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
+		return nil, nil
+	}
+
+	lns, err := db.searchLabelNames(ctx, qt, tfss, trAdjusted, maxLabelNames, maxMetrics)
 	if err != nil {
-		return nil, err
+		return nil, db.wrapError("search label names", err)
 	}
 
 	qt.Printf("found %d label names", len(lns))
 	return lns, nil
 }
 
-func (is *indexSearch) searchLabelNamesWithFiltersOnTimeRange(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int) (map[string]struct{}, error) {
+func (db *indexDB) searchLabelNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int) (map[string]struct{}, error) {
 	if tr == globalIndexTimeRange {
-		qtChild := qt.NewChild("search for label names in global index: filters=%s", tfss)
-		lns, err := is.searchLabelNamesWithFiltersOnDate(qtChild, tfss, globalIndexDate, maxLabelNames, maxMetrics)
-		qtChild.Done()
+		qtChild := qt.NewChild("search label names in global index: filters=%s, maxLabelNames=%d, maxMetrics=%d", tfss, maxLabelNames, maxMetrics)
+		defer qtChild.Done()
+		lns, err := db.searchLabelNamesByDateAndFilters(ctx, qtChild, globalIndexDate, tfss, maxLabelNames, maxMetrics)
 		return lns, err
 	}
 
 	minDate, maxDate := tr.DateRange()
-	var mu sync.Mutex
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		qtChild := qt.NewChild("search label names in per-day index on 1 day: filters=%s, date=%s, maxLabelNames=%d, maxMetrics=%d", tfss, dateToString(date), maxLabelNames, maxMetrics)
+		defer qtChild.Done()
+		return db.searchLabelNamesByDateAndFilters(ctx, qtChild, date, tfss, maxLabelNames, maxMetrics)
+	}
+
+	qt = qt.NewChild("parallel search label names in per-day index on %d days: filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", numDays, tfss, &tr, maxLabelNames, maxMetrics)
+	defer qt.Done()
 	wg := getWaitGroup()
+	defer putWaitGroup(wg)
+	var mu sync.Mutex
 	var errGlobal error
 	lns := make(map[string]struct{})
-	qt = qt.NewChild("parallel search for label names: filters=%s, timeRange=%s", tfss, &tr)
 	for date := minDate; date <= maxDate; date++ {
-		wg.Add(1)
-		qtChild := qt.NewChild("search for label names: filters=%s, date=%s", tfss, dateToString(date))
-		go func(date uint64) {
-			defer func() {
-				qtChild.Done()
-				wg.Done()
-			}()
-			isLocal := is.db.getIndexSearch(is.deadline)
-			lnsLocal, err := isLocal.searchLabelNamesWithFiltersOnDate(qtChild, tfss, date, maxLabelNames, maxMetrics)
-			is.db.putIndexSearch(isLocal)
+		if !beginConcurrentPerDaySearch(ctx) {
+			break
+		}
+		qtChild := qt.NewChild("search label names in per-day index on 1 day: filters=%s, date=%s, maxLabelNames=%d, maxMetrics=%d", tfss, dateToString(date), maxLabelNames, maxMetrics)
+		wg.Go(func() {
+			defer endConcurrentPerDaySearch()
+			defer qtChild.Done()
+
+			lnsLocal, err := db.searchLabelNamesByDateAndFilters(ctx, qtChild, date, tfss, maxLabelNames, maxMetrics)
 			mu.Lock()
 			defer mu.Unlock()
 			if errGlobal != nil {
@@ -563,28 +633,44 @@ func (is *indexSearch) searchLabelNamesWithFiltersOnTimeRange(qt *querytracer.Tr
 			for k := range lnsLocal {
 				lns[k] = struct{}{}
 			}
-		}(date)
+		})
 	}
 	wg.Wait()
-	putWaitGroup(wg)
-	qt.Done()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	return lns, errGlobal
 }
 
-func (is *indexSearch) searchLabelNamesWithFiltersOnDate(qt *querytracer.Tracer, tfss []*TagFilters, date uint64, maxLabelNames, maxMetrics int) (map[string]struct{}, error) {
+func (db *indexDB) searchLabelNamesByDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, maxLabelNames, maxMetrics int) (map[string]struct{}, error) {
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
+
 	var filter *uint64set.Set
+
+	// Skip searching metricIDs and instead search the index directly for simple
+	// label name queries that only include tfss with single exact metric name
+	// match. For example:
+	//
+	// /api/v1/labels?match=up or /api/v1/labels?extra_filters=up
+	//
+	// See https://github.com/VictoriaMetrics/VictoriaMetrics/pull/9489
 	if !isSingleMetricNameFilter(tfss) {
-		filter, err := is.searchMetricIDsWithFiltersOnDate(qt, tfss, date, maxMetrics)
+		var err error
+		filter, err = db.searchMetricIDsByDateAndFilters(ctx, qt, date, tfss, maxMetrics)
 		if err != nil {
 			return nil, err
 		}
-		if filter != nil && filter.Len() <= 100e3 {
+		if filter != nil && filter.Len() <= maxMetricIDsForDirectLabelsLookup {
 			// It is faster to obtain label names by metricIDs from the filter
 			// instead of scanning the inverted index for the matching filters.
 			// This should help https://github.com/VictoriaMetrics/VictoriaMetrics/issues/2978
-			metricIDs := filter.AppendTo(nil)
-			qt.Printf("sort %d metricIDs", len(metricIDs))
-			lns := is.getLabelNamesForMetricIDs(qt, metricIDs, maxLabelNames)
+			lns, err := is.getLabelNamesForMetricIDs(ctx, qt, date, filter, maxLabelNames)
+			if err != nil {
+				return nil, err
+			}
 			return lns, nil
 		}
 	}
@@ -616,7 +702,7 @@ func (is *indexSearch) searchLabelNamesWithFiltersOnDate(qt *querytracer.Tracer,
 	lns := make(map[string]struct{})
 	for len(lns) < maxLabelNames && ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -655,7 +741,7 @@ func (is *indexSearch) searchLabelNamesWithFiltersOnDate(qt *querytracer.Tracer,
 		} else {
 			_, key, err := unmarshalCompositeTagKey(labelName)
 			if err != nil {
-				return nil, fmt.Errorf("cannot unmarshal composite tag key: %s", err)
+				return nil, fmt.Errorf("cannot unmarshal composite tag key: %w", err)
 			}
 			lns[string(key)] = struct{}{}
 		}
@@ -670,52 +756,94 @@ func (is *indexSearch) searchLabelNamesWithFiltersOnDate(qt *querytracer.Tracer,
 	return lns, nil
 }
 
-func (is *indexSearch) getLabelNamesForMetricIDs(qt *querytracer.Tracer, metricIDs []uint64, maxLabelNames int) map[string]struct{} {
+func (is *indexSearch) getLabelNamesForMetricIDs(ctx context.Context, qt *querytracer.Tracer, date uint64, metricIDs *uint64set.Set, maxLabelNames int) (map[string]struct{}, error) {
 	lns := make(map[string]struct{})
-	if len(metricIDs) > 0 {
-		lns["__name__"] = struct{}{}
-	}
-
 	dmis := is.db.getDeletedMetricIDs()
 
-	var mn MetricName
-	foundLabelNames := 0
-	var buf []byte
-	for _, metricID := range metricIDs {
-		if dmis.Has(metricID) {
-			// skip deleted IDs from result
-			continue
-		}
-		var ok bool
-		buf, ok = is.searchMetricNameWithCache(buf[:0], metricID)
-		if !ok {
-			// It is likely the metricID->metricName entry didn't propagate to inverted index yet.
-			// Skip this metricID for now.
-			continue
-		}
-		if err := mn.Unmarshal(buf); err != nil {
-			logger.Panicf("FATAL: cannot unmarshal metricName %q: %s", buf, err)
-		}
-		for _, tag := range mn.Tags {
-			if _, ok := lns[string(tag.Key)]; !ok {
-				foundLabelNames++
-				lns[string(tag.Key)] = struct{}{}
-				if len(lns) >= maxLabelNames {
-					qt.Printf("hit the limit on the number of unique label names: %d", maxLabelNames)
-					return lns
+	var (
+		mn               MetricName
+		buf              []byte
+		err              error
+		foundLabelNames  int
+		loopsPaceLimiter int
+		metricNameFound  bool
+	)
+	metricIDs.ForEach(func(ids []uint64) bool {
+		for _, metricID := range ids {
+			if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return false
+				}
+			}
+			loopsPaceLimiter++
+			if dmis.Has(metricID) {
+				// skip deleted IDs from result
+				continue
+			}
+			var ok bool
+			buf, ok = is.searchMetricNameWithCache(buf[:0], date, metricID)
+			if !ok {
+				// It is likely the metricID->metricName entry didn't propagate to inverted index yet.
+				// Skip this metricID for now.
+				continue
+			}
+
+			// Indicates that at least one metricName has been found by
+			// metricID and therefore the __name__ label name must be added to
+			// the search result.
+			metricNameFound = true
+
+			if err := mn.Unmarshal(buf); err != nil {
+				logger.Panicf("FATAL: cannot unmarshal metricName %q: %s", buf, err)
+			}
+			for _, tag := range mn.Tags {
+				if _, ok := lns[string(tag.Key)]; !ok {
+					foundLabelNames++
+					lns[string(tag.Key)] = struct{}{}
+
+					// Compare with maxLabelNames-1 instead of maxLabelNames in
+					// order to have room for __name__ label name (see below).
+					if len(lns) >= maxLabelNames-1 {
+						qt.Printf("hit the limit on the number of unique label names: %d", maxLabelNames)
+						return false
+					}
 				}
 			}
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	qt.Printf("get %d distinct label names from %d metricIDs", foundLabelNames, len(metricIDs))
-	return lns
+	if metricNameFound {
+		// Not using len(lns) > 0 condition because it is unreliable:
+		// len(lns) can be zero if all metrics don't have labels.
+		lns["__name__"] = struct{}{}
+	}
+	qt.Printf("get %d distinct label names from %d metricIDs", foundLabelNames, metricIDs.Len())
+	return lns, nil
 }
 
 // SearchLabelValues returns label values for the given labelName, tfss and tr.
-func (db *indexDB) SearchLabelValues(qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int, deadline uint64) (map[string]struct{}, error) {
-	qt = qt.NewChild("search for label values: labelName=%q, filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", labelName, tfss, &tr, maxLabelValues, maxMetrics)
+func (db *indexDB) SearchLabelValues(ctx context.Context, qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
+	qt = qt.NewChild("search label values: labelName=%q, filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", labelName, tfss, &tr, maxLabelValues, maxMetrics)
 	defer qt.Done()
 
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
+		return nil, nil
+	}
+
+	lvs, err := db.searchLabelValues(ctx, qt, labelName, tfss, trAdjusted, maxLabelValues, maxMetrics)
+	if err != nil {
+		return nil, db.wrapError("search label values", err)
+	}
+	qt.Printf("found %d label values", len(lvs))
+	return lvs, nil
+}
+
+func (db *indexDB) searchLabelValues(ctx context.Context, qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
 	key := labelName
 	if key == "__name__" {
 		key = ""
@@ -723,11 +851,9 @@ func (db *indexDB) SearchLabelValues(qt *querytracer.Tracer, labelName string, t
 	if len(tfss) == 1 && len(tfss[0].tfs) == 1 && string(tfss[0].tfs[0].key) == key {
 		// tfss contains only a single filter on labelName. It is faster searching for label values
 		// without any filters and limits and then later applying the filter and the limit to the found label values.
-		qt.Printf("search for up to %d values for the label %q on the time range %s", maxMetrics, labelName, &tr)
+		qt.Printf("search up to %d values for the label %q on the time range %s", maxMetrics, labelName, &tr)
 
-		is := db.getIndexSearch(deadline)
-		lvs, err := is.searchLabelValuesOnTimeRange(qt, labelName, nil, tr, maxMetrics, maxMetrics)
-		db.putIndexSearch(is)
+		lvs, err := db.searchLabelValuesForTimeRange(ctx, qt, labelName, nil, tr, maxMetrics, maxMetrics)
 		if err != nil {
 			return nil, err
 		}
@@ -745,21 +871,12 @@ func (db *indexDB) SearchLabelValues(qt *querytracer.Tracer, labelName string, t
 			needSlowSearch = false
 		}
 		if !needSlowSearch {
-			qt.Printf("found %d label values", len(lvs))
 			return lvs, nil
 		}
 		qt.Printf("fall back to slow search because only a subset of label values is found")
 	}
 
-	is := db.getIndexSearch(deadline)
-	lvs, err := is.searchLabelValuesOnTimeRange(qt, labelName, tfss, tr, maxMetrics, maxMetrics)
-	db.putIndexSearch(is)
-	if err != nil {
-		return nil, err
-	}
-
-	qt.Printf("found %d label values", len(lvs))
-	return lvs, nil
+	return db.searchLabelValuesForTimeRange(ctx, qt, labelName, tfss, tr, maxMetrics, maxMetrics)
 }
 
 func filterLabelValues(lvs map[string]struct{}, tf *tagFilter, key string) {
@@ -770,7 +887,7 @@ func filterLabelValues(lvs map[string]struct{}, tf *tagFilter, key string) {
 		b = marshalTagValue(b, bytesutil.ToUnsafeBytes(lv))
 		ok, err := tf.match(b)
 		if err != nil {
-			logger.Panicf("BUG: cannot match label %q=%q with tagFilter %s: %w", key, lv, tf.String(), err)
+			logger.Panicf("BUG: cannot match label %q=%q with tagFilter %s: %s", key, lv, tf.String(), err)
 		}
 		if !ok {
 			delete(lvs, lv)
@@ -778,11 +895,11 @@ func filterLabelValues(lvs map[string]struct{}, tf *tagFilter, key string) {
 	}
 }
 
-func (is *indexSearch) searchLabelValuesOnTimeRange(qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
+func (db *indexDB) searchLabelValuesForTimeRange(ctx context.Context, qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
 	if tr == globalIndexTimeRange {
-		qtChild := qt.NewChild("search for label values in global index: labelName=%q, filters=%s", labelName, tfss)
-		lvs, err := is.searchLabelValuesOnDate(qtChild, labelName, tfss, globalIndexDate, maxLabelValues, maxMetrics)
-		qtChild.Done()
+		qtChild := qt.NewChild("search label values in global index: labelName=%q, filters=%s, maxLabelValues=%d, maxMetrics=%d", labelName, tfss, maxLabelValues, maxMetrics)
+		defer qtChild.Done()
+		lvs, err := db.searchLabelValuesByDateAndFilters(ctx, qtChild, globalIndexDate, labelName, tfss, maxLabelValues, maxMetrics)
 
 		// Skip empty values, since they have no any meaning.
 		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/600
@@ -792,22 +909,37 @@ func (is *indexSearch) searchLabelValuesOnTimeRange(qt *querytracer.Tracer, labe
 	}
 
 	minDate, maxDate := tr.DateRange()
-	var mu sync.Mutex
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		qtChild := qt.NewChild("search label values in per-day index on 1 day: labelName=%q, filters=%s, date=%s, maxLabelValues=%d, maxMetrics=%d", labelName, tfss, dateToString(date), maxLabelValues, maxMetrics)
+		defer qtChild.Done()
+		lvs, err := db.searchLabelValuesByDateAndFilters(ctx, qtChild, date, labelName, tfss, maxLabelValues, maxMetrics)
+
+		// Skip empty values, since they have no any meaning.
+		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/600
+		delete(lvs, "")
+
+		return lvs, err
+	}
+
+	qt = qt.NewChild("parallel search label values in per-day index on %d days: labelName=%q, filters=%s, timeRange=%s, maxLabelValues=%d, maxMetrics=%d", numDays, labelName, tfss, &tr, maxLabelValues, maxMetrics)
+	defer qt.Done()
 	wg := getWaitGroup()
+	defer putWaitGroup(wg)
+	var mu sync.Mutex
 	var errGlobal error
 	lvs := make(map[string]struct{})
-	qt = qt.NewChild("parallel search for label values: labelName=%q, filters=%s, timeRange=%s", labelName, tfss, &tr)
 	for date := minDate; date <= maxDate; date++ {
-		wg.Add(1)
-		qtChild := qt.NewChild("search for label values: filters=%s, date=%s", tfss, dateToString(date))
-		go func(date uint64) {
-			defer func() {
-				qtChild.Done()
-				wg.Done()
-			}()
-			isLocal := is.db.getIndexSearch(is.deadline)
-			lvsLocal, err := isLocal.searchLabelValuesOnDate(qtChild, labelName, tfss, date, maxLabelValues, maxMetrics)
-			is.db.putIndexSearch(isLocal)
+		if !beginConcurrentPerDaySearch(ctx) {
+			break
+		}
+		qtChild := qt.NewChild("search label values in per-day index on 1 day: labelName=%q, filters=%s, date=%s, maxLabelValues=%d, maxMetrics=%d", labelName, tfss, dateToString(date), maxLabelValues, maxMetrics)
+		wg.Go(func() {
+			defer endConcurrentPerDaySearch()
+			defer qtChild.Done()
+
+			lvsLocal, err := db.searchLabelValuesByDateAndFilters(ctx, qtChild, date, labelName, tfss, maxLabelValues, maxMetrics)
 			mu.Lock()
 			defer mu.Unlock()
 			if errGlobal != nil {
@@ -823,11 +955,13 @@ func (is *indexSearch) searchLabelValuesOnTimeRange(qt *querytracer.Tracer, labe
 			for v := range lvsLocal {
 				lvs[v] = struct{}{}
 			}
-		}(date)
+		})
 	}
 	wg.Wait()
-	putWaitGroup(wg)
-	qt.Done()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Skip empty values, since they have no any meaning.
 	// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/600
@@ -836,25 +970,38 @@ func (is *indexSearch) searchLabelValuesOnTimeRange(qt *querytracer.Tracer, labe
 	return lvs, errGlobal
 }
 
-func (is *indexSearch) searchLabelValuesOnDate(qt *querytracer.Tracer, labelName string, tfss []*TagFilters, date uint64, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
+func (db *indexDB) searchLabelValuesByDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, labelName string, tfss []*TagFilters, maxLabelValues, maxMetrics int) (map[string]struct{}, error) {
 	if labelName == "__name__" {
 		// __name__ label is encoded as empty string in indexdb.
 		labelName = ""
 	}
-	useCompositeScan := labelName != "" && isSingleMetricNameFilter(tfss)
+
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
+
 	var filter *uint64set.Set
-	if !useCompositeScan {
-		filter, err := is.searchMetricIDsWithFiltersOnDate(qt, tfss, date, maxMetrics)
+
+	// Skip searching metricIDs and instead search the index directly for simple
+	// label value queries that only include the labelName and tfss with single
+	// exact metric name match. For example:
+	//
+	// /api/v1/label/job/values?match=up or /api/v1/label/job/values?extra_filters=up
+	//
+	// See https://github.com/VictoriaMetrics/VictoriaMetrics/pull/9489
+	if labelName == "" || !isSingleMetricNameFilter(tfss) {
+		var err error
+		filter, err = db.searchMetricIDsByDateAndFilters(ctx, qt, date, tfss, maxMetrics)
 		if err != nil {
 			return nil, err
 		}
-		if filter != nil && filter.Len() <= 100e3 {
+		if filter != nil && filter.Len() <= maxMetricIDsForDirectLabelsLookup {
 			// It is faster to obtain label values by metricIDs from the filter
 			// instead of scanning the inverted index for the matching filters.
 			// This should help https://github.com/VictoriaMetrics/VictoriaMetrics/issues/2978
-			metricIDs := filter.AppendTo(nil)
-			qt.Printf("sort %d metricIDs", len(metricIDs))
-			lvs := is.getLabelValuesForMetricIDs(qt, labelName, metricIDs, maxLabelValues)
+			lvs, err := is.getLabelValuesForMetricIDs(ctx, qt, date, labelName, filter, maxLabelValues)
+			if err != nil {
+				return nil, err
+			}
 			return lvs, nil
 		}
 	}
@@ -881,7 +1028,7 @@ func (is *indexSearch) searchLabelValuesOnDate(qt *querytracer.Tracer, labelName
 	ts.Seek(prefix)
 	for len(lvs) < maxLabelValues && ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -917,7 +1064,7 @@ func (is *indexSearch) searchLabelValuesOnDate(qt *querytracer.Tracer, labelName
 	return lvs, nil
 }
 
-func (is *indexSearch) getLabelValuesForMetricIDs(qt *querytracer.Tracer, labelName string, metricIDs []uint64, maxLabelValues int) map[string]struct{} {
+func (is *indexSearch) getLabelValuesForMetricIDs(ctx context.Context, qt *querytracer.Tracer, date uint64, labelName string, metricIDs *uint64set.Set, maxLabelValues int) (map[string]struct{}, error) {
 	if labelName == "" {
 		labelName = "__name__"
 	}
@@ -927,33 +1074,47 @@ func (is *indexSearch) getLabelValuesForMetricIDs(qt *querytracer.Tracer, labelN
 	var mn MetricName
 	foundLabelValues := 0
 	var buf []byte
-	for _, metricID := range metricIDs {
-		if dmis.Has(metricID) {
-			// skip deleted IDs from result
-			continue
-		}
-		var ok bool
-		buf, ok = is.searchMetricNameWithCache(buf[:0], metricID)
-		if !ok {
-			// It is likely the metricID->metricName entry didn't propagate to inverted index yet.
-			// Skip this metricID for now.
-			continue
-		}
-		if err := mn.Unmarshal(buf); err != nil {
-			logger.Panicf("FATAL: cannot unmarshal metricName %q: %s", buf, err)
-		}
-		tagValue := mn.GetTagValue(labelName)
-		if _, ok := lvs[string(tagValue)]; !ok {
-			foundLabelValues++
-			lvs[string(tagValue)] = struct{}{}
-			if len(lvs) >= maxLabelValues {
-				qt.Printf("hit the limit on the number of unique label values for label %q: %d", labelName, maxLabelValues)
-				return lvs
+	loopsPaceLimiter := 0
+	var err error
+	metricIDs.ForEach(func(ids []uint64) bool {
+		for _, metricID := range ids {
+			if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return false
+				}
+			}
+			loopsPaceLimiter++
+			if dmis.Has(metricID) {
+				// skip deleted IDs from result
+				continue
+			}
+			var ok bool
+			buf, ok = is.searchMetricNameWithCache(buf[:0], date, metricID)
+			if !ok {
+				// It is likely the metricID->metricName entry didn't propagate to inverted index yet.
+				// Skip this metricID for now.
+				continue
+			}
+			if err := mn.Unmarshal(buf); err != nil {
+				logger.Panicf("FATAL: cannot unmarshal metricName %q: %s", buf, err)
+			}
+			tagValue := mn.GetTagValue(labelName)
+			if _, ok := lvs[string(tagValue)]; !ok {
+				foundLabelValues++
+				lvs[string(tagValue)] = struct{}{}
+				if len(lvs) >= maxLabelValues {
+					qt.Printf("hit the limit on the number of unique label values for label %q: %d", labelName, maxLabelValues)
+					return false
+				}
 			}
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	qt.Printf("get %d distinct values for label %q from %d metricIDs", foundLabelValues, labelName, len(metricIDs))
-	return lvs
+	qt.Printf("get %d distinct values for label %q from %d metricIDs", foundLabelValues, labelName, metricIDs.Len())
+	return lvs, nil
 }
 
 // SearchTagValueSuffixes returns all the tag value suffixes for the given tagKey and tagValuePrefix on the given tr.
@@ -961,43 +1122,58 @@ func (is *indexSearch) getLabelValuesForMetricIDs(qt *querytracer.Tracer, labelN
 // This allows implementing https://graphite-api.readthedocs.io/en/latest/api.html#metrics-find or similar APIs.
 //
 // If it returns maxTagValueSuffixes suffixes, then it is likely more than maxTagValueSuffixes suffixes is found.
-func (db *indexDB) SearchTagValueSuffixes(qt *querytracer.Tracer, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int, deadline uint64) (map[string]struct{}, error) {
-	qt = qt.NewChild("search tag value suffixes for timeRange=%s, tagKey=%q, tagValuePrefix=%q, delimiter=%c, maxTagValueSuffixes=%d",
-		&tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+func (db *indexDB) SearchTagValueSuffixes(ctx context.Context, qt *querytracer.Tracer, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+	qt = qt.NewChild("search tag value suffixes: timeRange=%s, tagKey=%q, tagValuePrefix=%q, delimiter=%c, maxTagValueSuffixes=%d", &tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
 	defer qt.Done()
 
-	// TODO: cache results?
-
-	is := db.getIndexSearch(deadline)
-	tvss, err := is.searchTagValueSuffixesForTimeRange(tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
-	db.putIndexSearch(is)
-	if err != nil {
-		return nil, err
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
+		return nil, nil
 	}
 
-	// Do not skip empty suffixes, since they may represent leaf tag values.
+	tvss, err := db.searchTagValueSuffixes(ctx, trAdjusted, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+	if err != nil {
+		return nil, db.wrapError("search tag value suffixes", err)
+	}
 
-	qt.Printf("found %d suffixes", len(tvss))
+	qt.Printf("found %d tag value suffixes", len(tvss))
 	return tvss, nil
 }
 
-func (is *indexSearch) searchTagValueSuffixesForTimeRange(tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+func (db *indexDB) searchTagValueSuffixes(ctx context.Context, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+	// TODO: cache results?
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
+	// Do not skip empty suffixes, since they may represent leaf tag values.
+	return is.searchTagValueSuffixesForTimeRange(ctx, tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+}
+
+func (is *indexSearch) searchTagValueSuffixesForTimeRange(ctx context.Context, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
 	if tr == globalIndexTimeRange {
-		return is.searchTagValueSuffixesAll(tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+		return is.searchTagValueSuffixesAll(ctx, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
 	}
 
 	minDate, maxDate := tr.DateRange()
-	// Query over multiple days in parallel.
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		return is.searchTagValueSuffixesForDate(ctx, date, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+	}
+
 	wg := getWaitGroup()
+	defer putWaitGroup(wg)
+	var mu sync.Mutex
 	var errGlobal error
-	var mu sync.Mutex // protects tvss + errGlobal from concurrent access below.
 	tvss := make(map[string]struct{})
-	for minDate <= maxDate {
-		wg.Add(1)
-		go func(date uint64) {
-			defer wg.Done()
-			isLocal := is.db.getIndexSearch(is.deadline)
-			tvssLocal, err := isLocal.searchTagValueSuffixesForDate(date, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
+	for date := minDate; date <= maxDate; date++ {
+		// TODO(@rtm0): Not using perDaySearchConcurrencyLimitCh for Graphite
+		// queries because SearchGraphitePaths() is recursive and may result
+		// in a deadlock. Figure out how to limit concurrency in this case.
+
+		wg.Go(func() {
+			isLocal := is.db.getIndexSearch()
+			tvssLocal, err := isLocal.searchTagValueSuffixesForDate(ctx, date, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
 			is.db.putIndexSearch(isLocal)
 			mu.Lock()
 			defer mu.Unlock()
@@ -1014,15 +1190,14 @@ func (is *indexSearch) searchTagValueSuffixesForTimeRange(tr TimeRange, tagKey, 
 			for k := range tvssLocal {
 				tvss[k] = struct{}{}
 			}
-		}(minDate)
-		minDate++
+		})
 	}
 	wg.Wait()
-	putWaitGroup(wg)
+
 	return tvss, errGlobal
 }
 
-func (is *indexSearch) searchTagValueSuffixesAll(tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+func (is *indexSearch) searchTagValueSuffixesAll(ctx context.Context, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
 	kb := &is.kb
 	nsPrefix := byte(nsPrefixTagToMetricIDs)
 	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefix)
@@ -1030,10 +1205,10 @@ func (is *indexSearch) searchTagValueSuffixesAll(tagKey, tagValuePrefix string, 
 	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagValuePrefix))
 	kb.B = kb.B[:len(kb.B)-1] // remove tagSeparatorChar from the end of kb.B
 	prefix := append([]byte(nil), kb.B...)
-	return is.searchTagValueSuffixesForPrefix(nsPrefix, prefix, len(tagValuePrefix), delimiter, maxTagValueSuffixes)
+	return is.searchTagValueSuffixesForPrefix(ctx, nsPrefix, prefix, len(tagValuePrefix), delimiter, maxTagValueSuffixes)
 }
 
-func (is *indexSearch) searchTagValueSuffixesForDate(date uint64, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+func (is *indexSearch) searchTagValueSuffixesForDate(ctx context.Context, date uint64, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
 	nsPrefix := byte(nsPrefixDateTagToMetricIDs)
 	kb := &is.kb
 	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefix)
@@ -1042,10 +1217,10 @@ func (is *indexSearch) searchTagValueSuffixesForDate(date uint64, tagKey, tagVal
 	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagValuePrefix))
 	kb.B = kb.B[:len(kb.B)-1] // remove tagSeparatorChar from the end of kb.B
 	prefix := append([]byte(nil), kb.B...)
-	return is.searchTagValueSuffixesForPrefix(nsPrefix, prefix, len(tagValuePrefix), delimiter, maxTagValueSuffixes)
+	return is.searchTagValueSuffixesForPrefix(ctx, nsPrefix, prefix, len(tagValuePrefix), delimiter, maxTagValueSuffixes)
 }
 
-func (is *indexSearch) searchTagValueSuffixesForPrefix(nsPrefix byte, prefix []byte, tagValuePrefixLen int, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
+func (is *indexSearch) searchTagValueSuffixesForPrefix(ctx context.Context, nsPrefix byte, prefix []byte, tagValuePrefixLen int, delimiter byte, maxTagValueSuffixes int) (map[string]struct{}, error) {
 	kb := &is.kb
 	ts := &is.ts
 	mp := &is.mp
@@ -1055,7 +1230,7 @@ func (is *indexSearch) searchTagValueSuffixesForPrefix(nsPrefix byte, prefix []b
 	tvss := make(map[string]struct{})
 	for len(tvss) < maxTagValueSuffixes && ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -1097,15 +1272,35 @@ func (is *indexSearch) searchTagValueSuffixesForPrefix(nsPrefix byte, prefix []b
 	return tvss, nil
 }
 
-func (db *indexDB) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, qHead, qTail []byte, maxPaths int, deadline uint64) (map[string]struct{}, error) {
-	qt = qt.NewChild("search for graphite paths: timeRange=%s, qHead=%q, qTail=%q, maxPaths=%d", &tr, bytesutil.ToUnsafeString(qHead), bytesutil.ToUnsafeString(qTail), maxPaths)
+func (db *indexDB) SearchGraphitePaths(ctx context.Context, qt *querytracer.Tracer, tr TimeRange, qHead, qTail []byte, maxPaths int) (map[string]struct{}, error) {
+	qt = qt.NewChild("search graphite paths: timeRange=%s, qHead=%q, qTail=%q, maxPaths=%d", &tr, bytesutil.ToUnsafeString(qHead), bytesutil.ToUnsafeString(qTail), maxPaths)
+	defer qt.Done()
+
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
+		return nil, nil
+	}
+
+	paths, err := db.searchGraphitePaths(ctx, qt, trAdjusted, qHead, qTail, maxPaths)
+	if err != nil {
+		return nil, db.wrapError("search graphite paths", err)
+	}
+
+	qt.Printf("found %d graphite paths", len(paths))
+	return paths, nil
+}
+
+func (db *indexDB) searchGraphitePaths(ctx context.Context, qt *querytracer.Tracer, tr TimeRange, qHead, qTail []byte, maxPaths int) (map[string]struct{}, error) {
+	// Also create a child tracer here to be able to track recursive calls.
+	qt = qt.NewChild("search graphite paths: timeRange=%s, qHead=%q, qTail=%q, maxPaths=%d", &tr, bytesutil.ToUnsafeString(qHead), bytesutil.ToUnsafeString(qTail), maxPaths)
 	defer qt.Done()
 
 	n := bytes.IndexAny(qTail, "*[{")
 	if n < 0 {
 		// Verify that qHead matches a metric name.
 		qHead = append(qHead, qTail...)
-		suffixes, err := db.SearchTagValueSuffixes(qt, tr, "", bytesutil.ToUnsafeString(qHead), '.', 1, deadline)
+		suffixes, err := db.searchTagValueSuffixes(ctx, tr, "", bytesutil.ToUnsafeString(qHead), '.', 1)
 		if err != nil {
 			return nil, err
 		}
@@ -1125,7 +1320,7 @@ func (db *indexDB) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, qHe
 		return map[string]struct{}{string(qHead): {}}, nil
 	}
 	qHead = append(qHead, qTail[:n]...)
-	suffixes, err := db.SearchTagValueSuffixes(qt, tr, "", bytesutil.ToUnsafeString(qHead), '.', maxPaths, deadline)
+	suffixes, err := db.searchTagValueSuffixes(ctx, tr, "", bytesutil.ToUnsafeString(qHead), '.', maxPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -1151,7 +1346,7 @@ func (db *indexDB) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, qHe
 	paths := make(map[string]struct{})
 	for suffix := range suffixes {
 		if len(paths) > maxPaths {
-			return nil, fmt.Errorf("more than maxPath=%d paths found", maxPaths)
+			return nil, fmt.Errorf("more than maxPaths=%d paths found", maxPaths)
 		}
 		if !re.MatchString(suffix) {
 			continue
@@ -1162,7 +1357,7 @@ func (db *indexDB) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, qHe
 			continue
 		}
 		qHead = append(qHead[:qHeadLen], suffix...)
-		ps, err := db.SearchGraphitePaths(qt, tr, qHead, qTail, maxPaths, deadline)
+		ps, err := db.searchGraphitePaths(ctx, qt, tr, qHead, qTail, maxPaths)
 		if err != nil {
 			return nil, err
 		}
@@ -1170,6 +1365,7 @@ func (db *indexDB) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, qHe
 			paths[p] = struct{}{}
 		}
 	}
+	qt.Printf("found %d graphite paths", len(paths))
 	return paths, nil
 }
 
@@ -1238,66 +1434,108 @@ func getRegexpPartsForGraphiteQuery(q string) ([]string, string) {
 // GetSeriesCount returns the approximate number of unique timeseries in the db.
 //
 // It includes the deleted series.
-func (db *indexDB) GetSeriesCount(deadline uint64) (uint64, error) {
-	is := db.getIndexSearch(deadline)
-	defer db.putIndexSearch(is)
-	return is.getSeriesCount()
+func (db *indexDB) GetSeriesCount(ctx context.Context) (uint64, error) {
+	count, err := db.getSeriesCount(ctx)
+	if err != nil {
+		return 0, db.wrapError("get series count", err)
+	}
+	return count, nil
 }
 
-func (is *indexSearch) getSeriesCount() (uint64, error) {
-	ts := &is.ts
+func (db *indexDB) getSeriesCount(ctx context.Context) (uint64, error) {
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
+
+	if db.s.disablePerDayIndex {
+		count, err := is.getSeriesCount(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	minDate, maxDate := db.tr.DateRange()
+	var total uint64
+	for date := minDate; date <= maxDate; date++ {
+		count, err := is.getSeriesCountByDate(ctx, date)
+		if err != nil {
+			return 0, err
+		}
+		total += count
+	}
+
+	// Also read global index for backward compatibility.
+	count, err := is.getSeriesCount(ctx)
+	if err != nil {
+		return 0, err
+	}
+	total += count
+
+	return total, nil
+}
+
+func (is *indexSearch) getSeriesCount(ctx context.Context) (uint64, error) {
 	kb := &is.kb
-	mp := &is.mp
+	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixMetricIDToTSID)
+	return is.getSeriesCountByPrefix(ctx, kb.B)
+}
+
+func (is *indexSearch) getSeriesCountByDate(ctx context.Context, date uint64) (uint64, error) {
+	kb := &is.kb
+	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixDateMetricIDToTSID)
+	kb.B = encoding.MarshalUint64(kb.B, date)
+	return is.getSeriesCountByPrefix(ctx, kb.B)
+}
+
+func (is *indexSearch) getSeriesCountByPrefix(ctx context.Context, prefix []byte) (uint64, error) {
+	ts := &is.ts
 	loopsPaceLimiter := 0
 	var metricIDsLen uint64
-	// Extract the number of series from ((__name__=value): metricIDs) rows
-	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixTagToMetricIDs)
-	kb.B = marshalTagValue(kb.B, nil)
-	ts.Seek(kb.B)
+
+	ts.Seek(prefix)
 	for ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
 		}
 		loopsPaceLimiter++
 		item := ts.Item
-		if !bytes.HasPrefix(item, kb.B) {
+		if !bytes.HasPrefix(item, prefix) {
 			break
-		}
-		tail := item[len(kb.B):]
-		n := bytes.IndexByte(tail, tagSeparatorChar)
-		if n < 0 {
-			return 0, fmt.Errorf("invalid tag->metricIDs line %q: cannot find tagSeparatorChar %d", item, tagSeparatorChar)
-		}
-		tail = tail[n+1:]
-		if err := mp.InitOnlyTail(item, tail); err != nil {
-			return 0, err
 		}
 		// Take into account deleted timeseries too.
 		// It is OK if series can be counted multiple times in rare cases -
 		// the returned number is an estimation.
-		metricIDsLen += uint64(mp.MetricIDsLen())
+		metricIDsLen++
 	}
 	if err := ts.Error(); err != nil {
-		return 0, fmt.Errorf("error when counting unique timeseries: %w", err)
+		return 0, err
 	}
 	return metricIDsLen, nil
 }
 
 // GetTSDBStatus returns topN entries for tsdb status for the given tfss, date and focusLabel.
-func (db *indexDB) GetTSDBStatus(qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int, deadline uint64) (*TSDBStatus, error) {
-	qt = qt.NewChild("collect TSDB status: filters=%s, date=%d, focusLabel=%q, topN=%d, maxMetrics=%d", tfss, date, focusLabel, topN, maxMetrics)
+func (db *indexDB) GetTSDBStatus(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int) (*TSDBStatus, error) {
+	qt = qt.NewChild("collect TSDB status: filters=%s, date=%s, focusLabel=%q, topN=%d, maxMetrics=%d", tfss, dateToString(date), focusLabel, topN, maxMetrics)
 	defer qt.Done()
 
-	is := db.getIndexSearch(deadline)
-	defer db.putIndexSearch(is)
-	return is.getTSDBStatus(qt, tfss, date, focusLabel, topN, maxMetrics)
+	ok, dateAdjusted := db.containsDate(date)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given date: %s", dateToString(date))
+		return &TSDBStatus{}, nil
+	}
+
+	status, err := db.getTSDBStatus(ctx, qt, dateAdjusted, tfss, focusLabel, topN, maxMetrics)
+	if err != nil {
+		return nil, db.wrapError("collect TSDB status", err)
+	}
+	return status, nil
 }
 
 // getTSDBStatus returns topN entries for tsdb status for the given tfss, date and focusLabel.
-func (is *indexSearch) getTSDBStatus(qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int) (*TSDBStatus, error) {
-	filter, err := is.searchMetricIDsWithFiltersOnDate(qt, tfss, date, maxMetrics)
+func (db *indexDB) getTSDBStatus(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, focusLabel string, topN, maxMetrics int) (*TSDBStatus, error) {
+	filter, err := db.searchMetricIDsByDateAndFilters(ctx, qt, date, tfss, maxMetrics)
 	if err != nil {
 		return nil, err
 	}
@@ -1305,6 +1543,9 @@ func (is *indexSearch) getTSDBStatus(qt *querytracer.Tracer, tfss []*TagFilters,
 		qt.Printf("no matching series for filter=%s", tfss)
 		return &TSDBStatus{}, nil
 	}
+
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
 
 	ts := &is.ts
 	kb := &is.kb
@@ -1331,7 +1572,7 @@ func (is *indexSearch) getTSDBStatus(qt *querytracer.Tracer, tfss []*TagFilters,
 	ts.Seek(prefix)
 	for ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -1439,7 +1680,7 @@ type TSDBStatus struct {
 	SeriesCountByFocusLabelValue []TopHeapEntry
 	SeriesCountByLabelValuePair  []TopHeapEntry
 	LabelValueCountByLabelName   []TopHeapEntry
-	SeriesQueryStatsByMetricName []MetricNamesStatsRecord
+	SeriesQueryStatsByMetricName []metricnamestats.StatRecord
 }
 
 func (status *TSDBStatus) hasEntries() bool {
@@ -1523,19 +1764,13 @@ func (th *topHeap) Pop() any {
 	panic(fmt.Errorf("BUG: Pop shouldn't be called"))
 }
 
-func (db *indexDB) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
+func (db *indexDB) DeleteSeries(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
 	qt = qt.NewChild("delete series: filters=%s, maxMetrics=%d", tfss, maxMetrics)
 	defer qt.Done()
 
-	is := db.getIndexSearch(noDeadline)
-	defer db.putIndexSearch(is)
-
-	// Unconditionally search global index since a given day in per-day
-	// index may not contain the full set of metricIDs that correspond
-	// to the tfss.
-	metricIDs, err := is.searchMetricIDs(qt, tfss, globalIndexTimeRange, maxMetrics)
+	metricIDs, err := db.searchMetricIDs(ctx, qt, tfss, db.tr, maxMetrics)
 	if err != nil {
-		return nil, err
+		return nil, db.wrapError("delete series", err)
 	}
 
 	db.saveDeletedMetricIDs(metricIDs)
@@ -1648,7 +1883,7 @@ func (db *indexDB) updateDeletedMetricIDs(metricIDs *uint64set.Set) {
 }
 
 func (db *indexDB) mustLoadDeletedMetricIDs() {
-	is := db.getIndexSearch(noDeadline)
+	is := db.getIndexSearch()
 	dmis, err := is.loadDeletedMetricIDs()
 	db.putIndexSearch(is)
 	if err != nil {
@@ -1682,9 +1917,87 @@ func (is *indexSearch) loadDeletedMetricIDs() (*uint64set.Set, error) {
 	return dmis, nil
 }
 
-// searchMetricIDs returns metricIDs for the given tfss and tr.
-func (db *indexDB) searchMetricIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) (*uint64set.Set, error) {
-	qt = qt.NewChild("search for matching metricIDs: filters=%s, timeRange=%s", tfss, &tr)
+// searchMetricIDs searches metricIDs by tag filters within the given time
+// range.
+//
+// If the number of unique metricIDs exceeds maxMetrics limit, the method
+// returns an error.
+func (db *indexDB) searchMetricIDs(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) (*uint64set.Set, error) {
+	qt = qt.NewChild("search metricIDs: filters=%s, timeRange=%s, maxMetrics=%d", tfss, &tr, maxMetrics)
+	defer qt.Done()
+
+	if db.s.disablePerDayIndex {
+		qtChild := qt.NewChild("search metricIDs in global index: filters=%s, maxMetrics=%d", tfss, maxMetrics)
+		defer qtChild.Done()
+		db.globalSearchCalls.Add(1)
+		return db.searchMetricIDsByDateAndFilters(ctx, qtChild, globalIndexDate, tfss, maxMetrics)
+	}
+
+	db.dateRangeSearchCalls.Add(1)
+	minDate, maxDate := tr.DateRange()
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		qtChild := qt.NewChild("search metricIDs in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		defer qtChild.Done()
+		return db.searchMetricIDsByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+	}
+
+	qtMultiDaySearch := qt.NewChild("parallel search metricIDs in per-day index on %d days: filters=%s, timeRange=%s, maxMetrics=%d", numDays, tfss, &tr, maxMetrics)
+	defer qtMultiDaySearch.Done()
+
+	var wg sync.WaitGroup
+	metricIDsByDate := make([]*uint64set.Set, numDays)
+	errByDate := make([]error, numDays)
+	for day := range numDays {
+		if !beginConcurrentPerDaySearch(ctx) {
+			break
+		}
+		date := minDate + uint64(day)
+		qtChild := qtMultiDaySearch.NewChild("search metricIDs in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		wg.Go(func() {
+			defer qtChild.Done()
+			defer endConcurrentPerDaySearch()
+			metricIDsByDate[day], errByDate[day] = db.searchMetricIDsByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+		})
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, err := range errByDate {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	qtMultiDaySearch.Printf("merge metricIDs")
+	all := &uint64set.Set{}
+	for _, metricIDs := range metricIDsByDate {
+		// Do not use UnionMayOwn because the search result may be coming from
+		// the tfssCache and its contents must not be modified.
+		all.Union(metricIDs)
+		if all.Len() > maxMetrics {
+			return nil, errTooManyTimeseries(maxMetrics)
+		}
+	}
+
+	qtMultiDaySearch.Printf("found %d unique metricIDs", all.Len())
+	return all, nil
+}
+
+// searchMetricIDsByDateAndFilters searches metricIDs by a date and tag filters.
+//
+// If the number of found metricIDs exceeds maxMetrics limit, the method returns
+// an error.
+//
+// The returned metricIDs set must not be modified because its pointer is stored
+// in tfssCache and subsequent searches for that date and tfss will return
+// invalid set.
+func (db *indexDB) searchMetricIDsByDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
+	qt = qt.NewChild("search metricIDs: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
 	defer qt.Done()
 
 	if len(tfss) == 0 {
@@ -1693,10 +2006,8 @@ func (db *indexDB) searchMetricIDs(qt *querytracer.Tracer, tfss []*TagFilters, t
 
 	tfKeyBuf := tagFiltersKeyBufPool.Get()
 	defer tagFiltersKeyBufPool.Put(tfKeyBuf)
-
-	tfKeyBuf.B = marshalTagFiltersKey(tfKeyBuf.B[:0], tfss, tr)
-	metricIDs, ok := db.getMetricIDsFromTagFiltersCache(qt, tfKeyBuf.B)
-	if ok {
+	tfKeyBuf.B = db.marshalTagFiltersKey(tfKeyBuf.B[:0], tfss, date)
+	if metricIDs, ok := db.getMetricIDsFromTagFiltersCache(qt, tfKeyBuf.B); ok {
 		// Fast path - metricIDs found in the cache
 		if metricIDs.Len() > maxMetrics {
 			return nil, errTooManyTimeseries(maxMetrics)
@@ -1705,17 +2016,64 @@ func (db *indexDB) searchMetricIDs(qt *querytracer.Tracer, tfss []*TagFilters, t
 	}
 
 	// Slow path - search for metricIDs in the db
-	is := db.getIndexSearch(deadline)
-	metricIDs, err := is.searchMetricIDs(qt, tfss, tr, maxMetrics)
-	db.putIndexSearch(is)
+	metricIDs, err := db.searchMetricIDsByDateAndFiltersSlow(ctx, qt, date, tfss, maxMetrics)
 	if err != nil {
-		return nil, fmt.Errorf("error when searching for metricIDs: %w", err)
+		return nil, err
 	}
 
 	// Store metricIDs in the cache.
 	db.putMetricIDsToTagFiltersCache(qt, metricIDs, tfKeyBuf.B)
 
+	qt.Printf("found %d metricIDs", metricIDs.Len())
 	return metricIDs, nil
+}
+
+// searchMetricIDsByDateAndFiltersSlow searches metricIDs by a date and tag
+// filters.
+//
+// Deleted metricIDs are excluded from the result.
+//
+// If the number of found metricIDs exceeds maxMetrics limit, the method returns
+// an error.
+//
+// It is called slow because it searches the index directly without consulting
+// the cache first. Callers should use searchMetricIDsByDateAndFilters instead.
+// The only place this method is called directly is in benchmarks.
+func (db *indexDB) searchMetricIDsByDateAndFiltersSlow(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
+	if int64(date)*msecPerDay >= db.s.minTimestampForCompositeIndex {
+		tfss = convertToCompositeTagFilterss(tfss)
+		qt.Printf("composite filters=%s", tfss)
+	}
+	metricIDs := &uint64set.Set{}
+	is := db.getIndexSearch()
+	defer db.putIndexSearch(is)
+	for _, tfs := range tfss {
+		if len(tfs.tfs) == 0 {
+			// An empty filters must be equivalent to `{__name__!=""}`
+			tfs = NewTagFilters()
+			if err := tfs.Add(nil, nil, true, false); err != nil {
+				logger.Panicf(`BUG: cannot add {__name__!=""} filter: %s`, err)
+			}
+		}
+		m, err := is.getMetricIDsForDateAndFilters(ctx, qt, date, tfs, maxMetrics)
+		if err != nil {
+			return nil, err
+		}
+		metricIDs.UnionMayOwn(m)
+		if metricIDs.Len() > maxMetrics {
+			return nil, errTooManyTimeseries(maxMetrics)
+		}
+	}
+
+	dmis := is.db.getDeletedMetricIDs()
+	metricIDs.Subtract(dmis)
+
+	qt.Printf("found %d metricIDs", metricIDs.Len())
+	return metricIDs, nil
+}
+
+func (db *indexDB) wrapError(op string, err error) error {
+	return fmt.Errorf("failed to %s in indexDB %q: %w", op, db.name, err)
 }
 
 // SearchTSIDs searches the TSIDs that correspond to filters within the given
@@ -1725,28 +2083,104 @@ func (db *indexDB) searchMetricIDs(qt *querytracer.Tracer, tfss []*TagFilters, t
 //
 // The method will fail if the number of found TSIDs exceeds maxMetrics or the
 // search has not completed within the specified deadline.
-func (db *indexDB) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) ([]TSID, error) {
+func (db *indexDB) SearchTSIDs(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]TSID, error) {
 	qt = qt.NewChild("search TSIDs: filters=%s, timeRange=%s, maxMetrics=%d", tfss, &tr, maxMetrics)
 	defer qt.Done()
 
-	metricIDs, err := db.searchMetricIDs(qt, tfss, tr, maxMetrics, deadline)
-	if err != nil {
-		return nil, err
-	}
-	if metricIDs.Len() == 0 {
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
 		return nil, nil
 	}
 
+	tsids, err := db.searchTSIDs(ctx, qt, tfss, trAdjusted, maxMetrics)
+	if err != nil {
+		return nil, db.wrapError("search TSIDs", err)
+	}
+	qt.Printf("found %d unique TSID(s)", len(tsids))
+	return tsids, nil
+}
+
+func (db *indexDB) searchTSIDs(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]TSID, error) {
+	if tr == globalIndexTimeRange {
+		qtChild := qt.NewChild("search TSIDs in global index: filters=%s, maxMetrics=%d", tfss, maxMetrics)
+		defer qtChild.Done()
+		return db.searchTSIDsByDateAndFilters(ctx, qtChild, globalIndexDate, tfss, maxMetrics)
+	}
+
+	minDate, maxDate := tr.DateRange()
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		qtChild := qt.NewChild("search TSIDs in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		defer qtChild.Done()
+		return db.searchTSIDsByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+	}
+
+	qt = qt.NewChild("parallel search TSIDs in per-day index on %d days: filters=%s, timeRange=%s, maxMetrics=%d", numDays, tfss, &tr, maxMetrics)
+	defer qt.Done()
+	var wg sync.WaitGroup
+	tsidsByDate := make([][]TSID, numDays)
+	errsByDate := make([]error, numDays)
+	for date := minDate; date <= maxDate; date++ {
+		if !beginConcurrentPerDaySearch(ctx) {
+			break
+		}
+		day := date - minDate
+		qtChild := qt.NewChild("search TSIDs in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		wg.Go(func() {
+			defer endConcurrentPerDaySearch()
+			defer qtChild.Done()
+			tsidsByDate[day], errsByDate[day] = db.searchTSIDsByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+		})
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var numTSIDs int
+	for day := range numDays {
+		err := errsByDate[day]
+		if err != nil {
+			return nil, err
+		}
+		numTSIDs += len(tsidsByDate[day])
+	}
+
+	qt.Printf("merge %d TSID(s)", numTSIDs)
+	tsids := mergeSortedTSIDs(tsidsByDate)
+	if len(tsids) > maxMetrics {
+		return nil, errTooManyTimeseries(maxMetrics)
+	}
+	return tsids, nil
+}
+
+func (db *indexDB) searchTSIDsByDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, maxMetrics int) ([]TSID, error) {
+	metricIDs, err := db.searchMetricIDsByDateAndFilters(ctx, qt, date, tfss, maxMetrics)
+	if err != nil {
+		return nil, err
+	}
+	return db.searchTSIDsByMetricIDs(ctx, qt, date, metricIDs)
+}
+
+func (db *indexDB) searchTSIDsByMetricIDs(ctx context.Context, qt *querytracer.Tracer, date uint64, metricIDs *uint64set.Set) ([]TSID, error) {
+	qt = qt.NewChild("search TSIDs on %s by %d metricIDs", dateToString(date), metricIDs.Len())
+	defer qt.Done()
+
 	tsids := make([]TSID, metricIDs.Len())
 	metricIDsToDelete := &uint64set.Set{}
+	var err error
 	i := 0
 	paceLimiter := 0
-	is := db.getIndexSearch(deadline)
+	is := db.getIndexSearch()
 	defer db.putIndexSearch(is)
 	metricIDs.ForEach(func(metricIDs []uint64) bool {
 		for _, metricID := range metricIDs {
 			if paceLimiter&paceLimiterSlowIterationsMask == 0 {
-				if err = checkSearchDeadlineAndPace(deadline); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
 					return false
 				}
 			}
@@ -1755,7 +2189,7 @@ func (db *indexDB) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr Ti
 			// Try obtaining TSIDs from MetricID->TSID cache. This is much faster
 			// than scanning the mergeset if it contains a lot of metricIDs.
 			tsid := &tsids[i]
-			err = db.getFromMetricIDCache(tsid, metricID)
+			err = db.s.getTSIDByMetricIDFromCache(tsid, metricID)
 			if err == nil {
 				// Fast path - the tsid for metricID is found in cache.
 				i++
@@ -1765,7 +2199,7 @@ func (db *indexDB) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr Ti
 				return false
 			}
 			err = nil
-			if !is.getTSIDByMetricID(tsid, metricID) {
+			if !is.searchTSID(tsid, date, metricID) {
 				// Cannot find TSID for the given metricID.
 				// This may be the case on incomplete indexDB
 				// due to snapshot or due to un-flushed entries.
@@ -1777,13 +2211,13 @@ func (db *indexDB) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr Ti
 				}
 				continue
 			}
-			db.putToMetricIDCache(metricID, tsid)
+			db.s.putTSIDByMetricIDToCache(metricID, tsid)
 			i++
 		}
 		return true
 	})
 	if err != nil {
-		return nil, fmt.Errorf("error when searching for TSIDs by metricIDs: %w", err)
+		return nil, err
 	}
 
 	tsids = tsids[:i]
@@ -1800,45 +2234,130 @@ func (db *indexDB) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr Ti
 	return tsids, nil
 }
 
-// searchMetricName appends metric name for the given metricID to dst
+// searchMetricName appends metric name for the given date and metricID to dst
 // and returns the result.
-func (db *indexDB) searchMetricName(dst []byte, metricID uint64, noCache bool) ([]byte, bool) {
-	is := db.getIndexSearchInternal(noDeadline, noCache)
+func (db *indexDB) searchMetricName(dst []byte, date, metricID uint64, noCache bool) ([]byte, bool) {
+	is := db.getIndexSearchInternal(noCache)
 	defer db.putIndexSearch(is)
-	return is.searchMetricName(dst, metricID)
+	return is.searchMetricName(dst, date, metricID)
 }
 
-func (db *indexDB) SearchMetricNames(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) ([]string, error) {
+func (db *indexDB) SearchMetricNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]string, error) {
 	qt = qt.NewChild("search metric names: filters=%s, timeRange=%s, maxMetrics=%d", tfss, &tr, maxMetrics)
 	defer qt.Done()
 
-	metricIDs, err := db.searchMetricIDs(qt, tfss, tr, maxMetrics, deadline)
-	if err != nil {
-		return nil, err
-	}
-	if metricIDs.Len() == 0 {
+	ok, trAdjusted := db.containsTimeRange(tr)
+	if !ok {
+		qt.Printf("indexDB doesn't contain data for the given time range: %s", &tr)
 		return nil, nil
 	}
 
+	metricNames, err := db.searchMetricNames(ctx, qt, tfss, trAdjusted, maxMetrics)
+	if err != nil {
+		return nil, db.wrapError("search metric names", err)
+	}
+	qt.Printf("found %d unique metric name(s)", len(metricNames))
+	return metricNames, nil
+}
+
+func (db *indexDB) searchMetricNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]string, error) {
+	if tr == globalIndexTimeRange {
+		qtChild := qt.NewChild("search metric names in global index: filters=%s, maxMetrics=%d", tfss, maxMetrics)
+		defer qtChild.Done()
+		return db.searchMetricNamesByDateAndFilters(ctx, qtChild, globalIndexDate, tfss, maxMetrics)
+	}
+
+	minDate, maxDate := tr.DateRange()
+	numDays := maxDate - minDate + 1
+	if numDays == 1 {
+		date := minDate
+		qtChild := qt.NewChild("search metric names in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		defer qtChild.Done()
+		return db.searchMetricNamesByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+	}
+
+	qt = qt.NewChild("parallel search metric names in per-day index on %d days: filters=%s, timeRange=%s, maxMetrics=%d", numDays, tfss, &tr, maxMetrics)
+	defer qt.Done()
+	var wg sync.WaitGroup
+	metricNamesByDate := make([][]string, numDays)
+	errsByDate := make([]error, numDays)
+	for date := minDate; date <= maxDate; date++ {
+		if !beginConcurrentPerDaySearch(ctx) {
+			break
+		}
+		day := date - minDate
+		qtChild := qt.NewChild("search metric names in per-day index on 1 day: filters=%s, date=%s, maxMetrics=%d", tfss, dateToString(date), maxMetrics)
+		wg.Go(func() {
+			defer endConcurrentPerDaySearch()
+			defer qtChild.Done()
+			metricNamesByDate[day], errsByDate[day] = db.searchMetricNamesByDateAndFilters(ctx, qtChild, date, tfss, maxMetrics)
+		})
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var numMetricNames int
+	for day := range numDays {
+		err := errsByDate[day]
+		if err != nil {
+			return nil, err
+		}
+		numMetricNames += len(metricNamesByDate[day])
+	}
+
+	qt.Printf("merge %d metric name(s)", numMetricNames)
+	uniqMetricNames := make(map[string]struct{})
+	for _, mns := range metricNamesByDate {
+		for _, mn := range mns {
+			uniqMetricNames[mn] = struct{}{}
+			if len(uniqMetricNames) > maxMetrics {
+				return nil, errTooManyTimeseries(maxMetrics)
+			}
+		}
+	}
+	metricNames := make([]string, 0, len(uniqMetricNames))
+	for mn := range uniqMetricNames {
+		metricNames = append(metricNames, mn)
+	}
+	return metricNames, nil
+}
+
+func (db *indexDB) searchMetricNamesByDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, tfss []*TagFilters, maxMetrics int) ([]string, error) {
+	metricIDs, err := db.searchMetricIDsByDateAndFilters(ctx, qt, date, tfss, maxMetrics)
+	if err != nil {
+		return nil, err
+	}
+	return db.searchMetricNamesByMetricIDs(ctx, qt, date, metricIDs)
+}
+
+func (db *indexDB) searchMetricNamesByMetricIDs(ctx context.Context, qt *querytracer.Tracer, date uint64, metricIDs *uint64set.Set) ([]string, error) {
+	qt = qt.NewChild("search metric names on %s by %d metricIDs", dateToString(date), metricIDs.Len())
+	defer qt.Done()
+
 	metricNames := make([]string, 0, metricIDs.Len())
 	metricIDsToDelete := &uint64set.Set{}
+	var err error
 	var metricName []byte
 	var ok bool
 	paceLimiter := 0
-	is := db.getIndexSearch(deadline)
+	is := db.getIndexSearch()
 	defer db.putIndexSearch(is)
 	metricIDs.ForEach(func(metricIDs []uint64) bool {
 		for _, metricID := range metricIDs {
 			if paceLimiter&paceLimiterSlowIterationsMask == 0 {
-				if err = checkSearchDeadlineAndPace(deadline); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
 					return false
 				}
 			}
 			paceLimiter++
 
-			metricName, ok = is.searchMetricNameWithCache(metricName[:0], metricID)
+			metricName, ok = is.searchMetricNameWithCache(metricName[:0], date, metricID)
 			if !ok {
-				// Cannot find TSID for the given metricID.
+				// Cannot find metric name for the given metricID.
 				// This may be the case on incomplete indexDB
 				// due to snapshot or due to un-flushed entries.
 				// Mark the metricID as deleted, so it is created again when new sample
@@ -1861,7 +2380,7 @@ func (db *indexDB) SearchMetricNames(qt *querytracer.Tracer, tfss []*TagFilters,
 		db.saveDeletedMetricIDs(metricIDsToDelete)
 	}
 
-	qt.Printf("loaded %d metric names", len(metricNames))
+	qt.Printf("found %d metric names", len(metricNames))
 	return metricNames, nil
 }
 
@@ -1909,65 +2428,113 @@ func (is *indexSearch) getTSIDByMetricName(dst *TSID, metricName []byte, date ui
 	return false
 }
 
-func (is *indexSearch) searchMetricNameWithCache(dst []byte, metricID uint64) ([]byte, bool) {
-	metricName := is.db.s.getMetricNameFromCache(dst, metricID)
+func (is *indexSearch) searchMetricNameWithCache(dst []byte, date, metricID uint64) ([]byte, bool) {
+	metricName := is.db.s.getMetricNameByMetricIDFromCache(dst, metricID)
 	if len(metricName) > len(dst) {
 		return metricName, true
 	}
 	var ok bool
-	dst, ok = is.searchMetricName(dst, metricID)
+	dst, ok = is.searchMetricName(dst, date, metricID)
 	if ok {
 		// There is no need in verifying whether the given metricID is deleted,
 		// since the filtering must be performed before calling this func.
-		is.db.s.putMetricNameToCache(metricID, dst)
+		is.db.s.putMetricNameByMetricIDToCache(metricID, dst)
 		return dst, true
 	}
 	return dst, false
 }
 
-func (is *indexSearch) searchMetricName(dst []byte, metricID uint64) ([]byte, bool) {
-	ts := &is.ts
+func (is *indexSearch) searchMetricName(dst []byte, date, metricID uint64) ([]byte, bool) {
+	if is.db.s.disablePerDayIndex {
+		return is.getMetricNameByMetricID(dst, metricID)
+	}
+
+	if dst, ok := is.getMetricNameByDateAndMetricID(dst, date, metricID); ok {
+		return dst, true
+	}
+	// Also search global index for backward compatibility.
+	return is.getMetricNameByMetricID(dst, metricID)
+}
+
+func (is *indexSearch) getMetricNameByMetricID(dst []byte, metricID uint64) ([]byte, bool) {
 	kb := &is.kb
 	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixMetricIDToMetricName)
 	kb.B = encoding.MarshalUint64(kb.B, metricID)
-	if err := ts.FirstItemWithPrefix(kb.B); err != nil {
+	return is.getMetricNameByPrefix(dst, kb.B)
+}
+
+func (is *indexSearch) getMetricNameByDateAndMetricID(dst []byte, date, metricID uint64) ([]byte, bool) {
+	kb := &is.kb
+	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixDateMetricIDToMetricName)
+	kb.B = encoding.MarshalUint64(kb.B, date)
+	kb.B = encoding.MarshalUint64(kb.B, metricID)
+	return is.getMetricNameByPrefix(dst, kb.B)
+}
+
+func (is *indexSearch) getMetricNameByPrefix(dst []byte, prefix []byte) ([]byte, bool) {
+	ts := &is.ts
+	if err := ts.FirstItemWithPrefix(prefix); err != nil {
 		if err == io.EOF {
 			return dst, false
 		}
-		logger.Panicf("FATAL: error when searching metricName by metricID; searchPrefix %q: %s", kb.B, err)
+		logger.Panicf("FATAL: error when searching metricName by prefix %q: %s", prefix, err)
 	}
-	v := ts.Item[len(kb.B):]
+	v := ts.Item[len(prefix):]
 	dst = append(dst, v...)
 	return dst, true
 }
 
+func (is *indexSearch) searchTSID(dst *TSID, date, metricID uint64) bool {
+	if is.db.s.disablePerDayIndex {
+		return is.getTSIDByMetricID(dst, metricID)
+	}
+
+	if is.getTSIDByDateAndMetricID(dst, date, metricID) {
+		return true
+	}
+	// Also search global index for backward compatibility.
+	return is.getTSIDByMetricID(dst, metricID)
+}
+
 func (is *indexSearch) getTSIDByMetricID(dst *TSID, metricID uint64) bool {
-	// There is no need in checking for deleted metricIDs here, since they
-	// must be checked by the caller.
-	ts := &is.ts
 	kb := &is.kb
 	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixMetricIDToTSID)
 	kb.B = encoding.MarshalUint64(kb.B, metricID)
-	if err := ts.FirstItemWithPrefix(kb.B); err != nil {
+	return is.getTSIDByPrefix(dst, kb.B)
+}
+
+func (is *indexSearch) getTSIDByDateAndMetricID(dst *TSID, date, metricID uint64) bool {
+	kb := &is.kb
+	kb.B = is.marshalCommonPrefix(kb.B[:0], nsPrefixDateMetricIDToTSID)
+	kb.B = encoding.MarshalUint64(kb.B, date)
+	kb.B = encoding.MarshalUint64(kb.B, metricID)
+	return is.getTSIDByPrefix(dst, kb.B)
+}
+
+func (is *indexSearch) getTSIDByPrefix(dst *TSID, prefix []byte) bool {
+	// There is no need in checking for deleted metricIDs here, since they
+	// must be checked by the caller.
+	ts := &is.ts
+	if err := ts.FirstItemWithPrefix(prefix); err != nil {
 		if err == io.EOF {
 			return false
 		}
-		logger.Panicf("FATAL: error when searching TSID by metricID=%d; searchPrefix %q: %s", metricID, kb.B, err)
+		logger.Panicf("FATAL: error when searching TSID by prefix %q: %s", prefix, err)
 	}
-	v := ts.Item[len(kb.B):]
+	v := ts.Item[len(prefix):]
 	tail, err := dst.Unmarshal(v)
 	if err != nil {
-		logger.Panicf("FATAL: cannot unmarshal the found TSID=%X for metricID=%d: %s", v, metricID, err)
+		logger.Panicf("FATAL: cannot unmarshal the found TSID=%X for prefix %q: %s", v, prefix, err)
 	}
 	if len(tail) > 0 {
-		logger.Panicf("FATAL: unexpected non-zero tail left after unmarshaling TSID for metricID=%d: %X", metricID, tail)
+		logger.Panicf("FATAL: unexpected non-zero tail left after unmarshaling TSID for prefix %q: %X", prefix, tail)
 	}
 	return true
 }
 
 // updateMetricIDsByMetricNameMatch matches metricName values for the given srcMetricIDs against tfs
 // and adds matching metrics to metricIDs.
-func (is *indexSearch) updateMetricIDsByMetricNameMatch(qt *querytracer.Tracer, metricIDs, srcMetricIDs *uint64set.Set, tfs []*tagFilter) error {
+func (is *indexSearch) updateMetricIDsByMetricNameMatch(ctx context.Context, qt *querytracer.Tracer, date uint64, metricIDs, srcMetricIDs *uint64set.Set, tfs []*tagFilter) error {
 	qt = qt.NewChild("filter out %d metric ids with filters=%s", srcMetricIDs.Len(), tfs)
 	defer qt.Done()
 
@@ -1985,12 +2552,12 @@ func (is *indexSearch) updateMetricIDsByMetricNameMatch(qt *querytracer.Tracer, 
 	defer PutMetricName(mn)
 	for loopsPaceLimiter, metricID := range sortedMetricIDs {
 		if loopsPaceLimiter&paceLimiterSlowIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
 		var ok bool
-		metricName.B, ok = is.searchMetricNameWithCache(metricName.B[:0], metricID)
+		metricName.B, ok = is.searchMetricNameWithCache(metricName.B[:0], date, metricID)
 		if !ok {
 			// It is likely the metricID->metricName entry didn't propagate to inverted index yet.
 			// Skip this metricID for now.
@@ -2172,49 +2739,7 @@ func matchTagFilters(mn *MetricName, tfs []*tagFilter, kb *bytesutil.ByteBuffer)
 
 func isSingleMetricNameFilter(tfss []*TagFilters) bool {
 	// We check if tfss contain only single filter which is __name__
-	return len(tfss) == 1 && len(tfss[0].tfs) == 1 && getMetricNameFilter(tfss[0]) != nil
-}
-
-func (is *indexSearch) searchMetricIDsWithFiltersOnDate(qt *querytracer.Tracer, tfss []*TagFilters, date uint64, maxMetrics int) (*uint64set.Set, error) {
-	if len(tfss) == 0 {
-		return nil, nil
-	}
-
-	var tr TimeRange
-	if date == globalIndexDate {
-		tr = globalIndexTimeRange
-	} else {
-		tr = TimeRange{
-			MinTimestamp: int64(date) * msecPerDay,
-			MaxTimestamp: int64(date+1)*msecPerDay - 1,
-		}
-	}
-
-	metricIDs, err := is.searchMetricIDsInternal(qt, tfss, tr, maxMetrics)
-	if err != nil {
-		return nil, err
-	}
-	return metricIDs, nil
-}
-
-// searchMetricIDs returns metricIDs for the given tfss and tr.
-//
-// The returned metricIDs are sorted.
-func (is *indexSearch) searchMetricIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) (*uint64set.Set, error) {
-	metricIDs, err := is.searchMetricIDsInternal(qt, tfss, tr, maxMetrics)
-	if err != nil {
-		return nil, err
-	}
-	if metricIDs.Len() == 0 {
-		// Nothing found
-		return nil, nil
-	}
-
-	// Filter out deleted metricIDs.
-	dmis := is.db.getDeletedMetricIDs()
-	metricIDs.Subtract(dmis)
-
-	return metricIDs, nil
+	return len(tfss) == 1 && tfss[0] != nil && len(tfss[0].tfs) == 1 && getMetricNameFilter(tfss[0]) != nil
 }
 
 func errTooManyTimeseries(maxMetrics int) error {
@@ -2224,73 +2749,14 @@ func errTooManyTimeseries(maxMetrics int) error {
 		"see https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#resource-usage-limits", maxMetrics)
 }
 
-func (is *indexSearch) searchMetricIDsInternal(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) (*uint64set.Set, error) {
-	qt = qt.NewChild("search for metric ids: filters=%s, timeRange=%s, maxMetrics=%d", tfss, &tr, maxMetrics)
-	defer qt.Done()
-
-	metricIDs := &uint64set.Set{}
-
-	if !is.legacyContainsTimeRange(tr) {
-		qt.Printf("indexdb doesn't contain data for the given timeRange=%s", &tr)
-		return metricIDs, nil
-	}
-
-	if tr.MinTimestamp >= is.db.s.minTimestampForCompositeIndex {
-		tfss = convertToCompositeTagFilterss(tfss)
-		qt.Printf("composite filters=%s", tfss)
-	}
-
-	for _, tfs := range tfss {
-		if len(tfs.tfs) == 0 {
-			// An empty filters must be equivalent to `{__name__!=""}`
-			tfs = NewTagFilters()
-			if err := tfs.Add(nil, nil, true, false); err != nil {
-				logger.Panicf(`BUG: cannot add {__name__!=""} filter: %s`, err)
-			}
-		}
-		qtChild := qt.NewChild("update metric ids: filters=%s, timeRange=%s", tfs, &tr)
-		prevMetricIDsLen := metricIDs.Len()
-		err := is.updateMetricIDsForTagFilters(qtChild, metricIDs, tfs, tr, maxMetrics+1)
-		qtChild.Donef("updated %d metric ids", metricIDs.Len()-prevMetricIDsLen)
-		if err != nil {
-			return nil, err
-		}
-		if metricIDs.Len() > maxMetrics {
-			return nil, errTooManyTimeseries(maxMetrics)
-		}
-	}
-	return metricIDs, nil
-}
-
-func (is *indexSearch) updateMetricIDsForTagFilters(qt *querytracer.Tracer, metricIDs *uint64set.Set, tfs *TagFilters, tr TimeRange, maxMetrics int) error {
-	if tr != globalIndexTimeRange {
-		// Fast path - search metricIDs by date range in the per-day inverted
-		// index.
-		qt.Printf("search metric ids in the per-day index")
-		is.db.dateRangeSearchCalls.Add(1)
-		minDate, maxDate := tr.DateRange()
-		return is.updateMetricIDsForDateRange(qt, metricIDs, tfs, minDate, maxDate, maxMetrics)
-	}
-
-	// Slow path - search metricIDs in the global inverted index.
-	qt.Printf("search metric ids in the global index")
-	is.db.globalSearchCalls.Add(1)
-	m, err := is.getMetricIDsForDateAndFilters(qt, globalIndexDate, tfs, maxMetrics)
-	if err != nil {
-		return err
-	}
-	metricIDs.UnionMayOwn(m)
-	return nil
-}
-
-func (is *indexSearch) getMetricIDsForTagFilter(qt *querytracer.Tracer, tf *tagFilter, maxMetrics int, maxLoopsCount int64) (*uint64set.Set, int64, error) {
+func (is *indexSearch) getMetricIDsForTagFilter(ctx context.Context, qt *querytracer.Tracer, tf *tagFilter, maxMetrics int, maxLoopsCount int64) (*uint64set.Set, int64, error) {
 	if tf.isNegative {
 		logger.Panicf("BUG: isNegative must be false")
 	}
 	metricIDs := &uint64set.Set{}
 	if len(tf.orSuffixes) > 0 {
 		// Fast path for orSuffixes - seek for rows for each value from orSuffixes.
-		loopsCount, err := is.updateMetricIDsForOrSuffixes(tf, metricIDs, maxMetrics, maxLoopsCount)
+		loopsCount, err := is.updateMetricIDsForOrSuffixes(ctx, tf, metricIDs, maxMetrics, maxLoopsCount)
 		qt.Printf("found %d metric ids for filter={%s} using exact search; spent %d loops", metricIDs.Len(), tf, loopsCount)
 		if err != nil {
 			return nil, loopsCount, fmt.Errorf("error when searching for metricIDs for tagFilter in fast path: %w; tagFilter=%s", err, tf)
@@ -2299,7 +2765,7 @@ func (is *indexSearch) getMetricIDsForTagFilter(qt *querytracer.Tracer, tf *tagF
 	}
 
 	// Slow path - scan for all the rows with the given prefix.
-	loopsCount, err := is.getMetricIDsForTagFilterSlow(tf, metricIDs.Add, maxLoopsCount)
+	loopsCount, err := is.getMetricIDsForTagFilterSlow(ctx, tf, metricIDs.Add, maxLoopsCount)
 	qt.Printf("found %d metric ids for filter={%s} using prefix search; spent %d loops", metricIDs.Len(), tf, loopsCount)
 	if err != nil {
 		return nil, loopsCount, fmt.Errorf("error when searching for metricIDs for tagFilter in slow path: %w; tagFilter=%s", err, tf)
@@ -2309,7 +2775,7 @@ func (is *indexSearch) getMetricIDsForTagFilter(qt *querytracer.Tracer, tf *tagF
 
 var errTooManyLoops = fmt.Errorf("too many loops is needed for applying this filter")
 
-func (is *indexSearch) getMetricIDsForTagFilterSlow(tf *tagFilter, f func(metricID uint64), maxLoopsCount int64) (int64, error) {
+func (is *indexSearch) getMetricIDsForTagFilterSlow(ctx context.Context, tf *tagFilter, f func(metricID uint64), maxLoopsCount int64) (int64, error) {
 	if len(tf.orSuffixes) > 0 {
 		logger.Panicf("BUG: the getMetricIDsForTagFilterSlow must be called only for empty tf.orSuffixes; got %s", tf.orSuffixes)
 	}
@@ -2326,7 +2792,7 @@ func (is *indexSearch) getMetricIDsForTagFilterSlow(tf *tagFilter, f func(metric
 	ts.Seek(prefix)
 	for ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterMediumIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return loopsCount, err
 			}
 		}
@@ -2399,7 +2865,7 @@ func (is *indexSearch) getMetricIDsForTagFilterSlow(tf *tagFilter, f func(metric
 	return loopsCount, nil
 }
 
-func (is *indexSearch) updateMetricIDsForOrSuffixes(tf *tagFilter, metricIDs *uint64set.Set, maxMetrics int, maxLoopsCount int64) (int64, error) {
+func (is *indexSearch) updateMetricIDsForOrSuffixes(ctx context.Context, tf *tagFilter, metricIDs *uint64set.Set, maxMetrics int, maxLoopsCount int64) (int64, error) {
 	if tf.isNegative {
 		logger.Panicf("BUG: isNegative must be false")
 	}
@@ -2410,7 +2876,7 @@ func (is *indexSearch) updateMetricIDsForOrSuffixes(tf *tagFilter, metricIDs *ui
 		kb.B = append(kb.B[:0], tf.prefix...)
 		kb.B = append(kb.B, orSuffix...)
 		kb.B = append(kb.B, tagSeparatorChar)
-		lc, err := is.updateMetricIDsForOrSuffix(kb.B, metricIDs, maxMetrics, maxLoopsCount-loopsCount)
+		lc, err := is.updateMetricIDsForOrSuffix(ctx, kb.B, metricIDs, maxMetrics, maxLoopsCount-loopsCount)
 		loopsCount += lc
 		if err != nil {
 			return loopsCount, err
@@ -2422,7 +2888,7 @@ func (is *indexSearch) updateMetricIDsForOrSuffixes(tf *tagFilter, metricIDs *ui
 	return loopsCount, nil
 }
 
-func (is *indexSearch) updateMetricIDsForOrSuffix(prefix []byte, metricIDs *uint64set.Set, maxMetrics int, maxLoopsCount int64) (int64, error) {
+func (is *indexSearch) updateMetricIDsForOrSuffix(ctx context.Context, prefix []byte, metricIDs *uint64set.Set, maxMetrics int, maxLoopsCount int64) (int64, error) {
 	ts := &is.ts
 	mp := &is.mp
 	var loopsCount int64
@@ -2430,7 +2896,7 @@ func (is *indexSearch) updateMetricIDsForOrSuffix(prefix []byte, metricIDs *uint
 	ts.Seek(prefix)
 	for metricIDs.Len() < maxMetrics && ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return loopsCount, err
 			}
 		}
@@ -2455,65 +2921,9 @@ func (is *indexSearch) updateMetricIDsForOrSuffix(prefix []byte, metricIDs *uint
 	return loopsCount, nil
 }
 
-func (is *indexSearch) updateMetricIDsForDateRange(qt *querytracer.Tracer, metricIDs *uint64set.Set, tfs *TagFilters, minDate, maxDate uint64, maxMetrics int) error {
-	if minDate == maxDate {
-		// Fast path - query only a single date.
-		m, err := is.getMetricIDsForDateAndFilters(qt, minDate, tfs, maxMetrics)
-		if err != nil {
-			return err
-		}
-		metricIDs.UnionMayOwn(m)
-		is.db.dateRangeSearchHits.Add(1)
-		return nil
-	}
-
-	// Slower path - search for metricIDs for each day in parallel.
-	qt = qt.NewChild("parallel search for metric ids in per-day index: filters=%s, dayRange=[%d..%d]", tfs, minDate, maxDate)
+func (is *indexSearch) getMetricIDsForDateAndFilters(ctx context.Context, qt *querytracer.Tracer, date uint64, tfs *TagFilters, maxMetrics int) (*uint64set.Set, error) {
+	qt = qt.NewChild("search metricIDs: filters=%s, date=%s, maxMetrics=%d", tfs, dateToString(date), maxMetrics)
 	defer qt.Done()
-	wg := getWaitGroup()
-	var errGlobal error
-	var mu sync.Mutex // protects metricIDs + errGlobal vars from concurrent access below
-	for minDate <= maxDate {
-		qtChild := qt.NewChild("parallel thread for date=%s", dateToString(minDate))
-		wg.Add(1)
-		go func(date uint64) {
-			defer func() {
-				qtChild.Done()
-				wg.Done()
-			}()
-			isLocal := is.db.getIndexSearch(is.deadline)
-			m, err := isLocal.getMetricIDsForDateAndFilters(qtChild, date, tfs, maxMetrics)
-			is.db.putIndexSearch(isLocal)
-			mu.Lock()
-			defer mu.Unlock()
-			if errGlobal != nil {
-				return
-			}
-			if err != nil {
-				dateStr := time.Unix(int64(date*24*3600), 0)
-				errGlobal = fmt.Errorf("cannot search for metricIDs at %s: %w", dateStr, err)
-				return
-			}
-			if metricIDs.Len() < maxMetrics {
-				metricIDs.UnionMayOwn(m)
-			}
-		}(minDate)
-		minDate++
-	}
-	wg.Wait()
-	putWaitGroup(wg)
-	if errGlobal != nil {
-		return errGlobal
-	}
-	is.db.dateRangeSearchHits.Add(1)
-	return nil
-}
-
-func (is *indexSearch) getMetricIDsForDateAndFilters(qt *querytracer.Tracer, date uint64, tfs *TagFilters, maxMetrics int) (*uint64set.Set, error) {
-	if qt.Enabled() {
-		qt = qt.NewChild("search for metric ids on a particular day: filters=%s, date=%s, maxMetrics=%d", tfs, dateToString(date), maxMetrics)
-		defer qt.Done()
-	}
 
 	// Sort tfs by loopsCount needed for performing each filter.
 	// This stats is usually collected from the previous queries.
@@ -2581,7 +2991,7 @@ func (is *indexSearch) getMetricIDsForDateAndFilters(qt *querytracer.Tracer, dat
 			continue
 		}
 		maxLoopsCount := getFirstPositiveLoopsCount(tfws[i+1:])
-		m, loopsCount, err := is.getMetricIDsForDateTagFilter(qtChild, tf, date, tfs.commonPrefix, maxDateMetrics, maxLoopsCount)
+		m, loopsCount, err := is.getMetricIDsForDateTagFilter(ctx, qtChild, tf, date, tfs.commonPrefix, maxDateMetrics, maxLoopsCount)
 		if err != nil {
 			if errors.Is(err, errTooManyLoops) {
 				// The tf took too many loops compared to the next filter. Postpone applying this filter.
@@ -2615,7 +3025,7 @@ func (is *indexSearch) getMetricIDsForDateAndFilters(qt *querytracer.Tracer, dat
 		// Populate all the metricIDs for the given (date),
 		// so later they can be filtered out with negative filters.
 		qt.Printf("all the filters are negative or match more than %d time series; fall back to searching for all the metric ids", maxDateMetrics)
-		m, err := is.getMetricIDsForDate(date, maxDateMetrics)
+		m, err := is.getMetricIDsForDate(ctx, date, maxDateMetrics)
 		if err != nil {
 			return nil, fmt.Errorf("cannot obtain all the metricIDs: %w", err)
 		}
@@ -2675,7 +3085,7 @@ func (is *indexSearch) getMetricIDsForDateAndFilters(qt *querytracer.Tracer, dat
 		if maxLoopsCount == int64Max {
 			maxLoopsCount = int64(metricIDsLen) * loopsCountPerMetricNameMatch
 		}
-		m, filterLoopsCount, err := is.getMetricIDsForDateTagFilter(qtChild, tf, date, tfs.commonPrefix, intMax, maxLoopsCount)
+		m, filterLoopsCount, err := is.getMetricIDsForDateTagFilter(ctx, qtChild, tf, date, tfs.commonPrefix, intMax, maxLoopsCount)
 		if err != nil {
 			if errors.Is(err, errTooManyLoops) {
 				// Postpone tf, since it took more loops than the next filter may need.
@@ -2707,12 +3117,12 @@ func (is *indexSearch) getMetricIDsForDateAndFilters(qt *querytracer.Tracer, dat
 		// Apply the postponed filters via metricName match.
 		qt.Printf("apply postponed filters=%s to %d metrics ids", tfsPostponed, metricIDs.Len())
 		var m uint64set.Set
-		if err := is.updateMetricIDsByMetricNameMatch(qt, &m, metricIDs, tfsPostponed); err != nil {
+		if err := is.updateMetricIDsByMetricNameMatch(ctx, qt, date, &m, metricIDs, tfsPostponed); err != nil {
 			return nil, err
 		}
 		return &m, nil
 	}
-	qt.Printf("found %d metric ids", metricIDs.Len())
+	qt.Printf("found %d metricIDs", metricIDs.Len())
 	return metricIDs, nil
 }
 
@@ -2755,6 +3165,20 @@ func (db *indexDB) createPerDayIndexes(date uint64, tsid *TSID, mn *MetricName) 
 	kb.B = encoding.MarshalUint64(kb.B, date)
 	ii.registerTagIndexes(kb.B, mn, tsid.MetricID)
 	kbPool.Put(kb)
+
+	// Create metricID -> metricName entry.
+	ii.B = marshalCommonPrefix(ii.B, nsPrefixDateMetricIDToMetricName)
+	ii.B = encoding.MarshalUint64(ii.B, date)
+	ii.B = encoding.MarshalUint64(ii.B, tsid.MetricID)
+	ii.B = mn.Marshal(ii.B)
+	ii.Next()
+
+	// Create metricID -> TSID entry.
+	ii.B = marshalCommonPrefix(ii.B, nsPrefixDateMetricIDToTSID)
+	ii.B = encoding.MarshalUint64(ii.B, date)
+	ii.B = encoding.MarshalUint64(ii.B, tsid.MetricID)
+	ii.B = tsid.Marshal(ii.B)
+	ii.Next()
 
 	db.tb.AddItems(ii.Items)
 }
@@ -2924,12 +3348,9 @@ func (is *indexSearch) hasMetricIDSlow(metricID uint64) bool {
 	return true
 }
 
-func (is *indexSearch) getMetricIDsForDateTagFilter(qt *querytracer.Tracer, tf *tagFilter, date uint64, commonPrefix []byte,
-	maxMetrics int, maxLoopsCount int64) (*uint64set.Set, int64, error) {
-	if qt.Enabled() {
-		qt = qt.NewChild("get metric ids for filter and date: filter={%s}, date=%s, maxMetrics=%d, maxLoopsCount=%d", tf, dateToString(date), maxMetrics, maxLoopsCount)
-		defer qt.Done()
-	}
+func (is *indexSearch) getMetricIDsForDateTagFilter(ctx context.Context, qt *querytracer.Tracer, tf *tagFilter, date uint64, commonPrefix []byte, maxMetrics int, maxLoopsCount int64) (*uint64set.Set, int64, error) {
+	qt = qt.NewChild("search metricIDs: filter={%s}, date=%s, maxMetrics=%d, maxLoopsCount=%d", tf, dateToString(date), maxMetrics, maxLoopsCount)
+	defer qt.Done()
 
 	if !bytes.HasPrefix(tf.prefix, commonPrefix) {
 		logger.Panicf("BUG: unexpected tf.prefix %q; must start with commonPrefix %q", tf.prefix, commonPrefix)
@@ -2942,7 +3363,7 @@ func (is *indexSearch) getMetricIDsForDateTagFilter(qt *querytracer.Tracer, tf *
 	tfNew := *tf
 	tfNew.isNegative = false // isNegative for the original tf is handled by the caller.
 	tfNew.prefix = kb.B
-	metricIDs, loopsCount, err := is.getMetricIDsForTagFilter(qt, &tfNew, maxMetrics, maxLoopsCount)
+	metricIDs, loopsCount, err := is.getMetricIDsForTagFilter(ctx, qt, &tfNew, maxMetrics, maxLoopsCount)
 	if err != nil {
 		return nil, loopsCount, err
 	}
@@ -2958,7 +3379,7 @@ func (is *indexSearch) getMetricIDsForDateTagFilter(qt *querytracer.Tracer, tf *
 	if err := tfGross.Init(prefix, tf.key, []byte(".+"), false, true); err != nil {
 		logger.Panicf(`BUG: cannot init tag filter: {%q=~".+"}: %s`, tf.key, err)
 	}
-	m, lc, err := is.getMetricIDsForTagFilter(qt, &tfGross, maxMetrics, maxLoopsCount)
+	m, lc, err := is.getMetricIDsForTagFilter(ctx, qt, &tfGross, maxMetrics, maxLoopsCount)
 	loopsCount += lc
 	if err != nil {
 		return nil, loopsCount, err
@@ -2974,32 +3395,25 @@ func (is *indexSearch) getLoopsCountAndTimestampForDateFilter(date uint64, tf *t
 	is.kb.B = appendDateTagFilterCacheKey(is.kb.B[:0], is.db.name, date, tf)
 	kb := kbPool.Get()
 	defer kbPool.Put(kb)
-	e := is.db.loopsPerDateTagFilterCache.GetEntry(bytesutil.ToUnsafeString(is.kb.B))
-	if e == nil {
+	kb.B = is.db.loopsPerDateTagFilterCache.Get(kb.B[:0], is.kb.B)
+	if len(kb.B) != 3*8 {
 		return 0, 0, 0
 	}
-	v := e.(*tagFiltersLoops)
-	return v.loopsCount, v.filterLoopsCount, v.timestamp
-}
-
-type tagFiltersLoops struct {
-	loopsCount       int64
-	filterLoopsCount int64
-	timestamp        uint64
-}
-
-func (v *tagFiltersLoops) SizeBytes() uint64 {
-	return uint64(unsafe.Sizeof(*v))
+	loopsCount := encoding.UnmarshalInt64(kb.B)
+	filterLoopsCount := encoding.UnmarshalInt64(kb.B[8:])
+	timestamp := encoding.UnmarshalUint64(kb.B[16:])
+	return loopsCount, filterLoopsCount, timestamp
 }
 
 func (is *indexSearch) storeLoopsCountForDateFilter(date uint64, tf *tagFilter, loopsCount, filterLoopsCount int64) {
-	v := tagFiltersLoops{
-		loopsCount:       loopsCount,
-		filterLoopsCount: filterLoopsCount,
-		timestamp:        fasttime.UnixTimestamp(),
-	}
+	currentTimestamp := fasttime.UnixTimestamp()
 	is.kb.B = appendDateTagFilterCacheKey(is.kb.B[:0], is.db.name, date, tf)
-	is.db.loopsPerDateTagFilterCache.PutEntry(string(is.kb.B), &v)
+	kb := kbPool.Get()
+	kb.B = encoding.MarshalInt64(kb.B[:0], loopsCount)
+	kb.B = encoding.MarshalInt64(kb.B, filterLoopsCount)
+	kb.B = encoding.MarshalUint64(kb.B, currentTimestamp)
+	is.db.loopsPerDateTagFilterCache.Set(is.kb.B, kb.B)
+	kbPool.Put(kb)
 }
 
 func appendDateTagFilterCacheKey(dst []byte, indexDBName string, date uint64, tf *tagFilter) []byte {
@@ -3009,27 +3423,27 @@ func appendDateTagFilterCacheKey(dst []byte, indexDBName string, date uint64, tf
 	return dst
 }
 
-func (is *indexSearch) getMetricIDsForDate(date uint64, maxMetrics int) (*uint64set.Set, error) {
+func (is *indexSearch) getMetricIDsForDate(ctx context.Context, date uint64, maxMetrics int) (*uint64set.Set, error) {
 	// Extract all the metricIDs from (date, __name__=value)->metricIDs entries.
 	kb := kbPool.Get()
 	defer kbPool.Put(kb)
 	kb.B = is.marshalCommonPrefixForDate(kb.B[:0], date)
 	kb.B = marshalTagValue(kb.B, nil)
 	var metricIDs uint64set.Set
-	if err := is.updateMetricIDsForPrefix(kb.B, &metricIDs, maxMetrics); err != nil {
+	if err := is.updateMetricIDsForPrefix(ctx, kb.B, &metricIDs, maxMetrics); err != nil {
 		return nil, err
 	}
 	return &metricIDs, nil
 }
 
-func (is *indexSearch) updateMetricIDsForPrefix(prefix []byte, metricIDs *uint64set.Set, maxMetrics int) error {
+func (is *indexSearch) updateMetricIDsForPrefix(ctx context.Context, prefix []byte, metricIDs *uint64set.Set, maxMetrics int) error {
 	ts := &is.ts
 	mp := &is.mp
 	loopsPaceLimiter := 0
 	ts.Seek(prefix)
 	for ts.NextItem() {
 		if loopsPaceLimiter&paceLimiterFastIterationsMask == 0 {
-			if err := checkSearchDeadlineAndPace(is.deadline); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
@@ -3220,7 +3634,7 @@ func (mp *tagToMetricIDsRowParser) ParseMetricIDs() {
 	mp.MetricIDs = slicesutil.SetLength(mp.MetricIDs, n)
 	metricIDs := mp.MetricIDs
 	_ = metricIDs[n-1]
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if len(tail) < 8 {
 			logger.Panicf("BUG: tail cannot be smaller than 8 bytes; got %d bytes; tail=%X", len(tail), tail)
 			return

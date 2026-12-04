@@ -2,7 +2,9 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -32,6 +34,7 @@ import (
 )
 
 const (
+	retention2Days  = 2 * 24 * time.Hour
 	retention31Days = 31 * 24 * time.Hour
 	retentionMax    = 100 * 12 * retention31Days
 	idbPrefilStart  = time.Hour
@@ -59,9 +62,12 @@ type Storage struct {
 	// indexdb rotation.
 	legacyNextRotationTimestamp atomic.Int64
 
-	path           string
-	cachePath      string
-	retentionMsecs int64
+	path                        string
+	cachePath                   string
+	retentionMsecs              int64
+	futureRetentionMsecs        int64
+	maxBackfillAgeMsecs         int64
+	denyQueriesOutsideRetention bool
 
 	// lock file for exclusive access to the storage on the given path.
 	flockF *os.File
@@ -158,13 +164,16 @@ type Storage struct {
 
 // OpenOptions optional args for MustOpenStorage
 type OpenOptions struct {
-	Retention             time.Duration
-	MaxHourlySeries       int
-	MaxDailySeries        int
-	DisablePerDayIndex    bool
-	TrackMetricNamesStats bool
-	IDBPrefillStart       time.Duration
-	LogNewSeries          bool
+	Retention                   time.Duration
+	FutureRetention             time.Duration
+	MaxBackfillAge              time.Duration
+	DenyQueriesOutsideRetention bool
+	MaxHourlySeries             int
+	MaxDailySeries              int
+	DisablePerDayIndex          bool
+	TrackMetricNamesStats       bool
+	IDBPrefillStart             time.Duration
+	LogNewSeries                bool
 }
 
 // MustOpenStorage opens storage on the given path with the given retentionMsecs.
@@ -180,16 +189,24 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
 	if retention <= 0 || retention > retentionMax {
 		retention = retentionMax
 	}
+	futureRetention := max(opts.FutureRetention, retention2Days)
+	maxBackfillAge := opts.MaxBackfillAge
+	if maxBackfillAge <= 0 || maxBackfillAge > retention {
+		maxBackfillAge = retention
+	}
 	idbPrefillStart := opts.IDBPrefillStart
 	if idbPrefillStart <= 0 {
 		idbPrefillStart = time.Hour
 	}
 	s := &Storage{
-		path:                   path,
-		cachePath:              filepath.Join(path, cacheDirname),
-		retentionMsecs:         retention.Milliseconds(),
-		stopCh:                 make(chan struct{}),
-		idbPrefillStartSeconds: idbPrefillStart.Milliseconds() / 1000,
+		path:                        path,
+		cachePath:                   filepath.Join(path, cacheDirname),
+		retentionMsecs:              retention.Milliseconds(),
+		futureRetentionMsecs:        futureRetention.Milliseconds(),
+		maxBackfillAgeMsecs:         maxBackfillAge.Milliseconds(),
+		denyQueriesOutsideRetention: opts.DenyQueriesOutsideRetention,
+		stopCh:                      make(chan struct{}),
+		idbPrefillStartSeconds:      idbPrefillStart.Milliseconds() / 1000,
 	}
 	s.logNewSeries.Store(opts.LogNewSeries)
 
@@ -267,7 +284,8 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
 
 	// check for free disk space before opening the table
 	// to prevent unexpected part merges. See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/4023
-	s.startFreeDiskSpaceWatcher()
+	freeSpaceBytes := fs.MustGetFreeSpace(s.path)
+	s.isReadOnly.Store(freeSpaceBytes < freeDiskSpaceLimitBytes)
 
 	// Load data
 	tablePath := filepath.Join(path, dataDirname)
@@ -305,14 +323,15 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
 	s.pendingHourEntries = &uint64set.Set{}
 	// Load nextDayMetricIDs cache after the data table is opened since it
 	// requires the partition index to operate properly.
-	date := fasttime.UnixDate()
-	nextDayMetricIDs := s.mustLoadNextDayMetricIDs(date)
+	timestamp := fasttime.UnixTimestamp()
+	nextDayMetricIDs := s.mustLoadNextDayMetricIDs(timestamp)
 	s.nextDayMetricIDs.Store(nextDayMetricIDs)
 	s.pendingNextDayMetricIDs = &uint64set.Set{}
 
 	s.startCurrHourMetricIDsUpdater()
 	s.startNextDayMetricIDsUpdater()
 	s.startLegacyRetentionWatcher()
+	s.startFreeDiskSpaceWatcher()
 
 	return s
 }
@@ -543,6 +562,7 @@ type Metrics struct {
 	TimestampsBlocksMerged uint64
 	TimestampsBytesSaved   uint64
 
+	TSIDCacheMode         uint64
 	TSIDCacheSize         uint64
 	TSIDCacheSizeBytes    uint64
 	TSIDCacheSizeMaxBytes uint64
@@ -550,6 +570,7 @@ type Metrics struct {
 	TSIDCacheMisses       uint64
 	TSIDCacheCollisions   uint64
 
+	MetricIDCacheMode         uint64
 	MetricIDCacheSize         uint64
 	MetricIDCacheSizeBytes    uint64
 	MetricIDCacheSizeMaxBytes uint64
@@ -557,6 +578,7 @@ type Metrics struct {
 	MetricIDCacheMisses       uint64
 	MetricIDCacheCollisions   uint64
 
+	MetricNameCacheMode         uint64
 	MetricNameCacheSize         uint64
 	MetricNameCacheSizeBytes    uint64
 	MetricNameCacheSizeMaxBytes uint64
@@ -624,6 +646,7 @@ func (s *Storage) UpdateMetrics(m *Metrics) {
 
 	var cs fastcache.Stats
 	s.tsidCache.UpdateStats(&cs)
+	m.TSIDCacheMode = s.tsidCache.Mode()
 	m.TSIDCacheSize += cs.EntriesCount
 	m.TSIDCacheSizeBytes += cs.BytesSize
 	m.TSIDCacheSizeMaxBytes += cs.MaxBytesSize
@@ -633,6 +656,7 @@ func (s *Storage) UpdateMetrics(m *Metrics) {
 
 	cs.Reset()
 	s.metricIDCache.UpdateStats(&cs)
+	m.MetricIDCacheMode = s.metricIDCache.Mode()
 	m.MetricIDCacheSize += cs.EntriesCount
 	m.MetricIDCacheSizeBytes += cs.BytesSize
 	m.MetricIDCacheSizeMaxBytes += cs.MaxBytesSize
@@ -642,6 +666,7 @@ func (s *Storage) UpdateMetrics(m *Metrics) {
 
 	cs.Reset()
 	s.metricNameCache.UpdateStats(&cs)
+	m.MetricNameCacheMode = s.metricNameCache.Mode()
 	m.MetricNameCacheSize += cs.EntriesCount
 	m.MetricNameCacheSizeBytes += cs.BytesSize
 	m.MetricNameCacheSizeMaxBytes += cs.MaxBytesSize
@@ -651,10 +676,7 @@ func (s *Storage) UpdateMetrics(m *Metrics) {
 
 	hmCurr := s.currHourMetricIDs.Load()
 	hmPrev := s.prevHourMetricIDs.Load()
-	hourMetricIDsLen := hmPrev.m.Len()
-	if hmCurr.m.Len() > hourMetricIDsLen {
-		hourMetricIDsLen = hmCurr.m.Len()
-	}
+	hourMetricIDsLen := max(hmCurr.m.Len(), hmPrev.m.Len())
 	m.HourMetricIDCacheSize += uint64(hourMetricIDsLen)
 	m.HourMetricIDCacheSizeBytes += hmCurr.m.SizeBytes()
 	m.HourMetricIDCacheSizeBytes += hmPrev.m.SizeBytes()
@@ -675,10 +697,7 @@ func (s *Storage) UpdateMetrics(m *Metrics) {
 	m.MetadataStorageCurrentSizeBytes = mr.CurrentSizeBytes
 	m.MetadataStorageMaxSizeBytes = mr.MaxSizeBytes
 
-	d := s.legacyNextRetentionSeconds()
-	if d < 0 {
-		d = 0
-	}
+	d := max(s.legacyNextRetentionSeconds(), 0)
 	m.NextRetentionSeconds = uint64(d)
 
 	s.tb.UpdateMetrics(&m.TableMetrics)
@@ -746,9 +765,7 @@ func (s *Storage) startFreeDiskSpaceWatcher() {
 		}
 	}
 	f()
-	s.freeDiskSpaceWatcherWG.Add(1)
-	go func() {
-		defer s.freeDiskSpaceWatcherWG.Done()
+	s.freeDiskSpaceWatcherWG.Go(func() {
 		d := timeutil.AddJitterToDuration(time.Second)
 		ticker := time.NewTicker(d)
 		defer ticker.Stop()
@@ -760,7 +777,7 @@ func (s *Storage) startFreeDiskSpaceWatcher() {
 				f()
 			}
 		}
-	}()
+	})
 }
 
 func (s *Storage) notifyReadWriteMode() {
@@ -769,19 +786,11 @@ func (s *Storage) notifyReadWriteMode() {
 }
 
 func (s *Storage) startCurrHourMetricIDsUpdater() {
-	s.currHourMetricIDsUpdaterWG.Add(1)
-	go func() {
-		s.currHourMetricIDsUpdater()
-		s.currHourMetricIDsUpdaterWG.Done()
-	}()
+	s.currHourMetricIDsUpdaterWG.Go(s.currHourMetricIDsUpdater)
 }
 
 func (s *Storage) startNextDayMetricIDsUpdater() {
-	s.nextDayMetricIDsUpdaterWG.Add(1)
-	go func() {
-		s.nextDayMetricIDsUpdater()
-		s.nextDayMetricIDsUpdaterWG.Done()
-	}()
+	s.nextDayMetricIDsUpdaterWG.Go(s.nextDayMetricIDsUpdater)
 }
 
 func (s *Storage) currHourMetricIDsUpdater() {
@@ -808,12 +817,12 @@ func (s *Storage) nextDayMetricIDsUpdater() {
 	for {
 		select {
 		case <-s.stopCh:
-			date := fasttime.UnixDate()
-			s.updateNextDayMetricIDs(date)
+			timestamp := fasttime.UnixTimestamp()
+			s.updateNextDayMetricIDs(timestamp)
 			return
 		case <-ticker.C:
-			date := fasttime.UnixDate()
-			s.updateNextDayMetricIDs(date)
+			timestamp := fasttime.UnixTimestamp()
+			s.updateNextDayMetricIDs(timestamp)
 		}
 	}
 }
@@ -874,7 +883,15 @@ func (s *Storage) MustClose() {
 	}
 }
 
-func (s *Storage) mustLoadNextDayMetricIDs(date uint64) *nextDayMetricIDs {
+func (s *Storage) mustLoadNextDayMetricIDs(timestamp uint64) *nextDayMetricIDs {
+	date := timestamp / (24 * 3600)
+	if isFirstHourOfDay(timestamp) {
+		// If this is the first hour of the day, allow to load nextDayMetricIDs
+		// collected during the next day index prefill during the last hour of
+		// the day before to speed up data ingestion. See updatePerDateData()
+		// and updateNextDayMetricIDs().
+		date--
+	}
 	ptw := s.tb.MustGetPartition(int64(date+1) * msecPerDay)
 	nextDayIDBID := ptw.pt.idb.id
 	s.tb.PutPartition(ptw)
@@ -907,7 +924,7 @@ func (s *Storage) mustLoadNextDayMetricIDs(date uint64) *nextDayMetricIDs {
 	}
 
 	// Unmarshal uint64set
-	m, tail, err := unmarshalUint64Set(src)
+	m, tail, err := uint64set.Unmarshal(src)
 	if err != nil {
 		logger.Infof("discarding %s because cannot load uint64set: %s", path, err)
 		return e
@@ -947,7 +964,7 @@ func (s *Storage) mustLoadHourMetricIDs(hour uint64, name string) *hourMetricIDs
 	}
 
 	// Unmarshal uint64set
-	m, tail, err := unmarshalUint64Set(src)
+	m, tail, err := uint64set.Unmarshal(src)
 	if err != nil {
 		logger.Infof("discarding %s because cannot load uint64set: %s", path, err)
 		return hm
@@ -968,7 +985,7 @@ func (s *Storage) mustSaveNextDayMetricIDs(e *nextDayMetricIDs) {
 	dst = encoding.MarshalUint64(dst, e.date)
 
 	// Marshal metricIDs
-	dst = marshalUint64Set(dst, &e.metricIDs)
+	dst = e.metricIDs.Marshal(dst)
 
 	fs.MustWriteSync(path, dst)
 }
@@ -981,35 +998,9 @@ func (s *Storage) mustSaveHourMetricIDs(hm *hourMetricIDs, name string) {
 	dst = encoding.MarshalUint64(dst, hm.hour)
 
 	// Marshal hm.m
-	dst = marshalUint64Set(dst, hm.m)
+	dst = hm.m.Marshal(dst)
 
 	fs.MustWriteSync(path, dst)
-}
-
-func unmarshalUint64Set(src []byte) (*uint64set.Set, []byte, error) {
-	mLen := encoding.UnmarshalUint64(src)
-	src = src[8:]
-	if uint64(len(src)) < 8*mLen {
-		return nil, nil, fmt.Errorf("cannot unmarshal uint64set; got %d bytes; want at least %d bytes", len(src), 8*mLen)
-	}
-	m := &uint64set.Set{}
-	for i := uint64(0); i < mLen; i++ {
-		metricID := encoding.UnmarshalUint64(src)
-		src = src[8:]
-		m.Add(metricID)
-	}
-	return m, src, nil
-}
-
-func marshalUint64Set(dst []byte, m *uint64set.Set) []byte {
-	dst = encoding.MarshalUint64(dst, uint64(m.Len()))
-	m.ForEach(func(part []uint64) bool {
-		for _, metricID := range part {
-			dst = encoding.MarshalUint64(dst, metricID)
-		}
-		return true
-	})
-	return dst
 }
 
 func mustGetMinTimestampForCompositeIndex(metadataDir string, isEmptyDB bool) int64 {
@@ -1062,16 +1053,65 @@ func (s *Storage) mustSaveCache(c *workingsetcache.Cache, name string) {
 // saveCacheLock prevents from data races when multiple concurrent goroutines save the same cache.
 var saveCacheLock sync.Mutex
 
-func (s *Storage) getMetricNameFromCache(dst []byte, metricID uint64) []byte {
+func (s *Storage) getTSIDByMetricIDFromCache(dst *TSID, metricID uint64) error {
+	// There is no need in checking for deleted metricIDs here, since they
+	// must be checked by the caller.
+	buf := (*[unsafe.Sizeof(*dst)]byte)(unsafe.Pointer(dst))
+	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
+	tmp := s.metricIDCache.Get(buf[:0], key[:])
+	if len(tmp) == 0 {
+		// The TSID for the given metricID wasn't found in the cache.
+		return io.EOF
+	}
+	if &tmp[0] != &buf[0] || len(tmp) != len(buf) {
+		return fmt.Errorf("corrupted MetricID->TSID cache: unexpected size for metricID=%d value; got %d bytes; want %d bytes", metricID, len(tmp), len(buf))
+	}
+	return nil
+}
+
+func (s *Storage) putTSIDByMetricIDToCache(metricID uint64, tsid *TSID) {
+	buf := (*[unsafe.Sizeof(*tsid)]byte)(unsafe.Pointer(tsid))
+	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
+	s.metricIDCache.Set(key[:], buf[:])
+}
+
+func (s *Storage) getMetricNameByMetricIDFromCache(dst []byte, metricID uint64) []byte {
 	// There is no need in checking for deleted metricIDs here, since they
 	// must be checked by the caller.
 	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
 	return s.metricNameCache.Get(dst, key[:])
 }
 
-func (s *Storage) putMetricNameToCache(metricID uint64, metricName []byte) {
+func (s *Storage) putMetricNameByMetricIDToCache(metricID uint64, metricName []byte) {
 	key := (*[unsafe.Sizeof(metricID)]byte)(unsafe.Pointer(&metricID))
 	s.metricNameCache.Set(key[:], metricName)
+}
+
+type indexDBType int
+
+const (
+	indexDBTypePt indexDBType = iota
+	indexDBTypeLegacyPrev
+	indexDBTypeLegacyCurr
+)
+
+func (t indexDBType) String() string {
+	return [...]string{"pt", "legacy_prev", "legacy_curr"}[t]
+}
+
+// indexDBWithType holds together the indexDB and its type.
+//
+// This type is used in searchAndMerge() to organize the code so that golang
+// profiles (cpu, mem, etc) could distinguish between searching pt-index, legacy
+// prev, and legacy curr indexDBs. Such profiles should significantly simplify
+// debugging index search performance issues.
+type indexDBWithType struct {
+	idb *indexDB
+	t   indexDBType
+}
+
+func (idbt indexDBWithType) String() string {
+	return fmt.Sprintf("%s (%s)", idbt.idb.name, idbt.t)
 }
 
 // searchAndMerge concurrently performs a search operation on all partition
@@ -1085,46 +1125,64 @@ func searchAndMerge[T any](qt *querytracer.Tracer, s *Storage, tr TimeRange, sea
 	qt = qt.NewChild("search indexDBs: timeRange=%v", &tr)
 	defer qt.Done()
 
-	var idbs []*indexDB
+	var zeroValue T
+	if tr.MinTimestamp < minUnixMilli {
+		tr.MinTimestamp = minUnixMilli
+	}
+	if tr.MaxTimestamp < tr.MinTimestamp {
+		return zeroValue, nil
+	}
+
+	var idbts []indexDBWithType
 
 	ptws := s.tb.GetPartitions(tr)
 	defer s.tb.PutPartitions(ptws)
 	for _, ptw := range ptws {
-		idbs = append(idbs, ptw.pt.idb)
+		idbt := indexDBWithType{
+			idb: ptw.pt.idb,
+			t:   indexDBTypePt,
+		}
+		idbts = append(idbts, idbt)
 	}
 
 	legacyIDBs := s.getLegacyIndexDBs()
 	defer s.putLegacyIndexDBs(legacyIDBs)
-	idbs = legacyIDBs.appendTo(idbs)
+	idbts = legacyIDBs.appendTo(idbts)
 
-	if len(idbs) == 0 {
+	if len(idbts) == 0 {
 		qt.Printf("no indexDBs found")
 		var zeroValue T
 		return zeroValue, nil
 	}
 
-	data := make([]T, len(idbs))
-	errs := make([]error, len(idbs))
+	data := make([]T, len(idbts))
+	errs := make([]error, len(idbts))
 
-	if len(idbs) == 1 {
+	if len(idbts) == 1 {
 		// It is faster to process one indexDB without spawning goroutines.
-		idb := idbs[0]
-		searchTR := s.adjustTimeRange(tr, idb.tr)
-		qtChild := qt.NewChild("search indexDB %s: timeRange=%v", idb.name, &searchTR)
-		data[0], errs[0] = search(qtChild, idb, searchTR)
+		idbt := idbts[0]
+		qtChild := qt.NewChild("search indexDB %s: timeRange=%v", idbt, &tr)
+		data[0], errs[0] = search(qtChild, idbt.idb, tr)
 		qtChild.Done()
 	} else {
-		qtSearch := qt.NewChild("search %d indexDBs in parallel", len(idbs))
+		qtSearch := qt.NewChild("search %d indexDBs in parallel", len(idbts))
 		var wg sync.WaitGroup
-		for i, idb := range idbs {
-			searchTR := s.adjustTimeRange(tr, idb.tr)
-			qtChild := qtSearch.NewChild("search indexDB %s: timeRange=%v", idb.name, &searchTR)
-			wg.Add(1)
-			go func(qt *querytracer.Tracer, i int, idb *indexDB, tr TimeRange) {
-				defer wg.Done()
-				defer qt.Done()
-				data[i], errs[i] = search(qt, idb, tr)
-			}(qtChild, i, idb, searchTR)
+		for i, idbt := range idbts {
+			qtChild := qtSearch.NewChild("search indexDB %s: timeRange=%v", idbt, &tr)
+			wg.Go(func() {
+				// Intentionally repeat the same search code for each indexDB
+				// type so that profiles (cpu, mem, etc) could show how many
+				// resources have been consumed by each indexDB type.
+				switch idbt.t {
+				case indexDBTypePt:
+					data[i], errs[i] = search(qtChild, idbt.idb, tr)
+				case indexDBTypeLegacyPrev:
+					data[i], errs[i] = search(qtChild, idbt.idb, tr)
+				case indexDBTypeLegacyCurr:
+					data[i], errs[i] = search(qtChild, idbt.idb, tr)
+				}
+				qtChild.Done()
+			})
 		}
 		wg.Wait()
 		qtSearch.Done()
@@ -1190,19 +1248,41 @@ func searchAndMergeUniq(qt *querytracer.Tracer, s *Storage, tr TimeRange, search
 	return res, nil
 }
 
+// checkTimeRange returns an error if time range is outside the allowed
+// -retentionPeriod or -futureRetention window when
+// -denyQueriesOutsideRetention flag is set
+func (s *Storage) checkTimeRange(tr TimeRange) error {
+	if !s.denyQueriesOutsideRetention {
+		return nil
+	}
+
+	minTimestamp, maxTimestamp := s.tb.getMinMaxRetentionTimestamps()
+	if minTimestamp <= tr.MinTimestamp && tr.MaxTimestamp <= maxTimestamp {
+		return nil
+	}
+
+	retention := time.Duration(s.retentionMsecs) * time.Millisecond
+	futureRetention := time.Duration(s.futureRetentionMsecs) * time.Millisecond
+	return fmt.Errorf("the given time range %s is outside the allowed -retentionPeriod=%s, -futureRetention=%s "+
+		"according to -denyQueriesOutsideRetention", &tr, retention, futureRetention)
+}
+
 // SearchTSIDs searches the TSIDs that correspond to filters within the given
 // time range.
 //
 // The returned TSIDs are sorted.
 //
-// The method will fail if the number of found TSIDs exceeds maxMetrics or the
-// search has not completed within the specified deadline.
-func (s *Storage) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) ([]TSID, error) {
+// The method will fail if the number of found TSIDs exceeds maxMetrics.
+func (s *Storage) SearchTSIDs(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]TSID, error) {
 	qt = qt.NewChild("search TSIDs: filters=%s, timeRange=%s, maxMetrics=%d", tfss, &tr, maxMetrics)
 	defer qt.Done()
 
+	if err := s.checkTimeRange(tr); err != nil {
+		return nil, err
+	}
+
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) ([]TSID, error) {
-		return idb.SearchTSIDs(qt, tfss, tr, maxMetrics, deadline)
+		return idb.SearchTSIDs(ctx, qt, tfss, tr, maxMetrics)
 	}
 
 	merge := func(data [][]TSID) []TSID {
@@ -1234,10 +1314,13 @@ func (s *Storage) SearchTSIDs(qt *querytracer.Tracer, tfss []*TagFilters, tr Tim
 //
 // The marshaled metric names must be unmarshaled via
 // MetricName.UnmarshalString().
-func (s *Storage) SearchMetricNames(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) ([]string, error) {
+func (s *Storage) SearchMetricNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxMetrics int) ([]string, error) {
 	qt = qt.NewChild("search metric names: filters=%s, timeRange=%s, maxMetrics: %d", tfss, &tr, maxMetrics)
+	if err := s.checkTimeRange(tr); err != nil {
+		return nil, err
+	}
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) ([]string, error) {
-		return idb.SearchMetricNames(qt, tfss, tr, maxMetrics, deadline)
+		return idb.SearchMetricNames(ctx, qt, tfss, tr, maxMetrics)
 	}
 
 	merge := func(data [][]string) []string {
@@ -1265,9 +1348,6 @@ func (s *Storage) SearchMetricNames(qt *querytracer.Tracer, tfss []*TagFilters, 
 	return res, nil
 }
 
-// ErrDeadlineExceeded is returned when the request times out.
-var ErrDeadlineExceeded = fmt.Errorf("deadline exceeded")
-
 // DeleteSeries marks as deleted all series matching the given tfss and
 // resets caches where the corresponding TSIDs and MetricIDs may be stored if
 // needed.
@@ -1278,7 +1358,7 @@ var ErrDeadlineExceeded = fmt.Errorf("deadline exceeded")
 //
 // If legacy indexDBs are present, the method will also delete the metricIDs
 // from them.
-func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (int, error) {
+func (s *Storage) DeleteSeries(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (int, error) {
 	qt = qt.NewChild("delete series: filters=%s, maxMetrics=%d", tfss, maxMetrics)
 	defer qt.Done()
 
@@ -1289,11 +1369,11 @@ func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMe
 	// Not deleting in parallel because the deletion operation is rare.
 
 	all := &uint64set.Set{}
-	legacyDMIs, err := s.legacyDeleteSeries(qt, tfss, maxMetrics)
+	legacyDMIs, err := s.legacyDeleteSeries(ctx, qt, tfss, maxMetrics)
 	if err != nil {
 		return 0, err
 	}
-	all.UnionMayOwn(legacyDMIs)
+	all.Union(legacyDMIs)
 
 	ptws := s.tb.GetAllPartitions(nil)
 	defer s.tb.PutPartitions(ptws)
@@ -1304,12 +1384,12 @@ func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMe
 		if legacyDMIs.Len() > 0 {
 			idb.updateDeletedMetricIDs(legacyDMIs)
 		}
-		dmis, err := idb.DeleteSeries(qt, tfss, maxMetrics)
+		dmis, err := idb.DeleteSeries(ctx, qt, tfss, maxMetrics)
 		if err != nil {
 			return 0, err
 		}
 		n := dmis.Len()
-		all.UnionMayOwn(dmis)
+		all.Union(dmis)
 		qt.Printf("deleted %d metricIDs from %s partition indexDB", n, idb.name)
 	}
 
@@ -1319,12 +1399,12 @@ func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMe
 }
 
 // SearchLabelNames searches for label names matching the given tfss on tr.
-func (s *Storage) SearchLabelNames(qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int, deadline uint64) ([]string, error) {
+func (s *Storage) SearchLabelNames(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, tr TimeRange, maxLabelNames, maxMetrics int) ([]string, error) {
 	qt = qt.NewChild("search for label names: filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", tfss, &tr, maxLabelNames, maxMetrics)
 	defer qt.Done()
 
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) (map[string]struct{}, error) {
-		return idb.SearchLabelNames(qt, tfss, tr, maxLabelNames, maxMetrics, deadline)
+		return idb.SearchLabelNames(ctx, qt, tfss, tr, maxLabelNames, maxMetrics)
 	}
 	res, err := searchAndMergeUniq(qt, s, tr, search, maxLabelNames)
 	if err != nil {
@@ -1335,12 +1415,12 @@ func (s *Storage) SearchLabelNames(qt *querytracer.Tracer, tfss []*TagFilters, t
 }
 
 // SearchLabelValues searches for label values for the given labelName, filters and tr.
-func (s *Storage) SearchLabelValues(qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int, deadline uint64) ([]string, error) {
+func (s *Storage) SearchLabelValues(ctx context.Context, qt *querytracer.Tracer, labelName string, tfss []*TagFilters, tr TimeRange, maxLabelValues, maxMetrics int) ([]string, error) {
 	qt = qt.NewChild("search for label values: labelName=%q, filters=%s, timeRange=%s, maxLabelNames=%d, maxMetrics=%d", labelName, tfss, &tr, maxLabelValues, maxMetrics)
 	defer qt.Done()
 
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) (map[string]struct{}, error) {
-		return idb.SearchLabelValues(qt, labelName, tfss, tr, maxLabelValues, maxMetrics, deadline)
+		return idb.SearchLabelValues(ctx, qt, labelName, tfss, tr, maxLabelValues, maxMetrics)
 	}
 	res, err := searchAndMergeUniq(qt, s, tr, search, maxLabelValues)
 	if err != nil {
@@ -1359,9 +1439,9 @@ func (s *Storage) SearchLabelValues(qt *querytracer.Tracer, labelName string, tf
 //
 // If more than maxTagValueSuffixes suffixes is found, then only the first
 // maxTagValueSuffixes suffixes is returned.
-func (s *Storage) SearchTagValueSuffixes(qt *querytracer.Tracer, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int, deadline uint64) ([]string, error) {
+func (s *Storage) SearchTagValueSuffixes(ctx context.Context, qt *querytracer.Tracer, tr TimeRange, tagKey, tagValuePrefix string, delimiter byte, maxTagValueSuffixes int) ([]string, error) {
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) (map[string]struct{}, error) {
-		return idb.SearchTagValueSuffixes(qt, tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes, deadline)
+		return idb.SearchTagValueSuffixes(ctx, qt, tr, tagKey, tagValuePrefix, delimiter, maxTagValueSuffixes)
 	}
 	res, err := searchAndMergeUniq(qt, s, tr, search, maxTagValueSuffixes)
 	if err != nil {
@@ -1373,10 +1453,10 @@ func (s *Storage) SearchTagValueSuffixes(qt *querytracer.Tracer, tr TimeRange, t
 
 // SearchGraphitePaths returns all the matching paths for the given graphite
 // query on the given tr.
-func (s *Storage) SearchGraphitePaths(qt *querytracer.Tracer, tr TimeRange, query []byte, maxPaths int, deadline uint64) ([]string, error) {
+func (s *Storage) SearchGraphitePaths(ctx context.Context, qt *querytracer.Tracer, tr TimeRange, query []byte, maxPaths int) ([]string, error) {
 	query = replaceAlternateRegexpsWithGraphiteWildcards(query)
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) (map[string]struct{}, error) {
-		return idb.SearchGraphitePaths(qt, tr, nil, query, maxPaths, deadline)
+		return idb.SearchGraphitePaths(ctx, qt, tr, nil, query, maxPaths)
 	}
 
 	res, err := searchAndMergeUniq(qt, s, tr, search, maxPaths)
@@ -1434,13 +1514,13 @@ func replaceAlternateRegexpsWithGraphiteWildcards(b []byte) []byte {
 // more than one indexDB.
 //
 // It also includes the deleted series.
-func (s *Storage) GetSeriesCount(deadline uint64) (uint64, error) {
+func (s *Storage) GetSeriesCount(ctx context.Context) (uint64, error) {
 	tr := TimeRange{
 		MinTimestamp: 0,
 		MaxTimestamp: time.Now().UnixMilli(),
 	}
 	search := func(_ *querytracer.Tracer, idb *indexDB, _ TimeRange) (uint64, error) {
-		return idb.GetSeriesCount(deadline)
+		return idb.GetSeriesCount(ctx)
 	}
 	merge := func(data []uint64) uint64 {
 		var total uint64
@@ -1457,29 +1537,53 @@ func (s *Storage) GetSeriesCount(deadline uint64) (uint64, error) {
 // The method does not provide status for legacy IDBs because merging partition
 // indexDB and legacy indexDB statuses is non-trivial and not many users use
 // this status for historical data.
-func (s *Storage) GetTSDBStatus(qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int, deadline uint64) (*TSDBStatus, error) {
+func (s *Storage) GetTSDBStatus(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int) (*TSDBStatus, error) {
+	qt = qt.NewChild("collect TSDB status: filters=%s, date=%s, focusLabel=%q, topN=%d, maxMetrics=%d", tfss, dateToString(date), focusLabel, topN, maxMetrics)
+	defer qt.Done()
+
 	timestamp := int64(date) * msecPerDay
 	ptw := s.tb.GetPartition(timestamp)
 	if ptw == nil {
+		// If no partition is found for the given date, then both partition and
+		// legacy index do not have status for that date, therefore returning
+		// early.
+		qt.Printf("%s is outside the database retention period", dateToString(date))
 		return &TSDBStatus{}, nil
 	}
 	defer s.tb.PutPartition(ptw)
 
-	if s.disablePerDayIndex {
-		date = globalIndexDate
-	}
-
-	res, err := ptw.pt.idb.GetTSDBStatus(qt, tfss, date, focusLabel, topN, maxMetrics, deadline)
+	var (
+		res *TSDBStatus
+		err error
+	)
+	idbName := ptw.pt.idb.name
+	qt.Printf("collect TSDB status in indexDB %s", idbName)
+	res, err = ptw.pt.idb.GetTSDBStatus(ctx, qt, tfss, date, focusLabel, topN, maxMetrics)
 	if err != nil {
 		return nil, err
 	}
+	if res.hasEntries() {
+		qt.Printf("collected TSDB status in indexDB %s", idbName)
+	} else {
+		qt.Printf("TSDB status was not found in indexDB %s", idbName)
+		// fallback to the legacy indexDBs search
+		// since after migration monthly partition may not have stats for time range covered
+		// by partition index.
+		res, err = s.legacyGetTSDBStatus(ctx, qt, tfss, date, focusLabel, topN, maxMetrics)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if s.metricsTracker != nil && len(res.SeriesCountByMetricName) > 0 {
 		// for performance reason always check if metricsTracker is configured
+		qt.Printf("update TSDB status with metric name usage stats")
 		names := make([]string, len(res.SeriesCountByMetricName))
 		for idx, mns := range res.SeriesCountByMetricName {
 			names[idx] = mns.Name
 		}
 		res.SeriesQueryStatsByMetricName = s.metricsTracker.GetStatRecordsForNames(0, 0, names)
+		qt.Printf("updated TSDB status with usage stats for %d metric names", len(names))
 	}
 	return res, nil
 }
@@ -1613,47 +1717,6 @@ var metricRowsInsertCtxPool sync.Pool
 
 const maxMetricRowsPerBlock = 8000
 
-// It has been found empirically, that once the time range is bigger than 40
-// days searching using per-day index becomes slower than using global index.
-//
-// TODO(rtm0): Extract into a flag?
-const maxDaysForPerDaySearch = 40
-
-// adjustTimeRange decides whether to use the time range as is or use
-// globalIndexTimeRange based on the time range length and -disablePerDayIndex
-// flag.
-func (s *Storage) adjustTimeRange(searchTR, idbTR TimeRange) TimeRange {
-	// If the per day index is disabled, unconditionally search global index.
-	if s.disablePerDayIndex {
-		return globalIndexTimeRange
-	}
-
-	tr := idbTR
-	if idbTR.contains(searchTR.MinTimestamp) {
-		tr.MinTimestamp = searchTR.MinTimestamp
-	}
-	if idbTR.contains(searchTR.MaxTimestamp) {
-		tr.MaxTimestamp = searchTR.MaxTimestamp
-	}
-
-	// For legacy IndexDBs only, partition indexDBs can't span more than a
-	// month.
-	minDate, maxDate := tr.DateRange()
-	if maxDate-minDate > maxDaysForPerDaySearch {
-		return globalIndexTimeRange
-	}
-
-	// For partition IndexDBs only. If the final time range is still the same as
-	// the idb time range, then return globalIndexTimeRange to indicate that we
-	// want to search the global index since the entire index db needs to be
-	// searched anyway.
-	if tr == idbTR {
-		return globalIndexTimeRange
-	}
-
-	return tr
-}
-
 // RegisterMetricNames registers all the metric names from mrs in the indexdb, so they can be queried later.
 //
 // The the MetricRow.Timestamp is used for registering the metric name at the given day according to the timestamp.
@@ -1693,17 +1756,17 @@ func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {
 			}
 			ptw = s.tb.MustGetPartition(mr.Timestamp)
 			idb = ptw.pt.idb
-			is = idb.getIndexSearch(noDeadline)
+			is = idb.getIndexSearch()
 			deletedMetricIDs = idb.getDeletedMetricIDs()
 		}
 
-		if s.getTSIDFromCache(&lTSID, mr.MetricNameRaw) && !deletedMetricIDs.Has(lTSID.TSID.MetricID) {
+		if s.getTSIDByMetricNameFromCache(&lTSID, mr.MetricNameRaw) && !deletedMetricIDs.Has(lTSID.TSID.MetricID) {
 			// Fast path - the TSID for the given mr.MetricNameRaw has been
 			// found in cache and isn't deleted. If the TSID is deleted, we
 			// re-register time series. Eventually, the deleted TSID will be
 			// removed from the cache.
 
-			if !is.hasMetricID(lTSID.TSID.MetricID) {
+			if s.disablePerDayIndex && !is.hasMetricID(lTSID.TSID.MetricID) {
 				if err := mn.UnmarshalRaw(mr.MetricNameRaw); err != nil {
 					if firstWarn == nil {
 						firstWarn = fmt.Errorf("cannot unmarshal MetricNameRaw %q: %w", mr.MetricNameRaw, err)
@@ -1713,9 +1776,9 @@ func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {
 				}
 				mn.sortTags()
 				idb.createGlobalIndexes(&lTSID.TSID, mn)
-				idb.createPerDayIndexes(date, &lTSID.TSID, mn)
 				seriesRepopulated++
-			} else if !is.hasDateMetricID(date, lTSID.TSID.MetricID) {
+			}
+			if !s.disablePerDayIndex && !is.hasDateMetricID(date, lTSID.TSID.MetricID) {
 				if err := mn.UnmarshalRaw(mr.MetricNameRaw); err != nil {
 					if firstWarn == nil {
 						firstWarn = fmt.Errorf("cannot unmarshal MetricNameRaw %q: %w", mr.MetricNameRaw, err)
@@ -1725,6 +1788,7 @@ func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {
 				}
 				mn.sortTags()
 				idb.createPerDayIndexes(date, &lTSID.TSID, mn)
+				seriesRepopulated++
 			}
 
 			continue
@@ -1748,14 +1812,14 @@ func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {
 
 		if is.getTSIDByMetricName(&lTSID.TSID, metricNameBuf, date) {
 			// Slower path - the TSID has been found in indexdb.
-			s.storeTSIDToCache(&lTSID, mr.MetricNameRaw)
+			s.putTSIDByMetricNameToCache(&lTSID, mr.MetricNameRaw)
 			continue
 		}
 
 		// Slowest path - there is no TSID in indexdb for the given mr.MetricNameRaw. Create it.
 		generateTSID(&lTSID.TSID, mn)
 		createAllIndexesForMetricName(idb, mn, &lTSID.TSID, date)
-		s.storeTSIDToCache(&lTSID, mr.MetricNameRaw)
+		s.putTSIDByMetricNameToCache(&lTSID, mr.MetricNameRaw)
 		newSeriesCount++
 	}
 	if ptw != nil {
@@ -1802,7 +1866,7 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 	var newSeriesCount uint64
 	var seriesRepopulated uint64
 
-	minTimestamp, maxTimestamp := s.tb.getMinMaxTimestamps()
+	minTimestamp, maxTimestamp := s.tb.getMinMaxIngestionTimestamps()
 
 	var lTSID legacyTSID
 	var ptw *partitionWrapper
@@ -1824,11 +1888,11 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 			}
 		}
 		if mr.Timestamp < minTimestamp {
-			// Skip rows with too small timestamps outside the retention.
+			// Skip rows with too small timestamps outside the retention or -maxBackfillAge.
 			if firstWarn == nil {
 				metricName := getUserReadableMetricName(mr.MetricNameRaw)
-				firstWarn = fmt.Errorf("cannot insert row with too small timestamp %d outside the retention; minimum allowed timestamp is %d; "+
-					"probably you need updating -retentionPeriod command-line flag; metricName: %s",
+				firstWarn = fmt.Errorf("cannot insert row with too small timestamp %d; minimum allowed timestamp is %d; "+
+					"probably you need updating -retentionPeriod or -maxBackfillAge command-line flags; metricName: %s",
 					mr.Timestamp, minTimestamp, metricName)
 			}
 			s.tooSmallTimestampRows.Add(1)
@@ -1862,16 +1926,16 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 			}
 			ptw = s.tb.MustGetPartition(r.Timestamp)
 			idb = ptw.pt.idb
-			is = idb.getIndexSearch(noDeadline)
+			is = idb.getIndexSearch()
 			deletedMetricIDs = idb.getDeletedMetricIDs()
 		}
 
 		// Search for TSID for the given mr.MetricNameRaw and store it at r.TSID.
-		if string(mr.MetricNameRaw) == string(prevMetricNameRaw) {
+		if string(mr.MetricNameRaw) == string(prevMetricNameRaw) && !deletedMetricIDs.Has(prevTSID.MetricID) {
 			// Fast path - the current mr contains the same metric name as the previous mr, so it contains the same TSID.
 			// This path should trigger on bulk imports when many rows contain the same MetricNameRaw.
 
-			if !is.hasMetricID(prevTSID.MetricID) {
+			if s.disablePerDayIndex && !is.hasMetricID(prevTSID.MetricID) {
 				// The found TSID is not present in the current indexDB (one
 				// that corresponds to the timestamp of the current sample).
 				// Create it in the current indexdb.
@@ -1898,15 +1962,15 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 
 		// tsidCache may contain TSIDs that were deleted from some indexDBs but
 		// are still in use in other indexDBs. Thus, also check if a given TSID
-		// was not deleted deom the current indexDB.
-		if s.getTSIDFromCache(&lTSID, mr.MetricNameRaw) && !deletedMetricIDs.Has(lTSID.TSID.MetricID) {
+		// was not deleted from the current indexDB.
+		if s.getTSIDByMetricNameFromCache(&lTSID, mr.MetricNameRaw) && !deletedMetricIDs.Has(lTSID.TSID.MetricID) {
 			// Fast path - the TSID for the given mr.MetricNameRaw has been found in cache and isn't deleted.
 
 			r.TSID = lTSID.TSID
 			prevTSID = r.TSID
 			prevMetricNameRaw = mr.MetricNameRaw
 
-			if !is.hasMetricID(lTSID.TSID.MetricID) {
+			if s.disablePerDayIndex && !is.hasMetricID(lTSID.TSID.MetricID) {
 				// The found TSID is from the another partition indexdb. Create it in the current partition indexdb.
 				if err := mn.UnmarshalRaw(mr.MetricNameRaw); err != nil {
 					if firstWarn == nil {
@@ -1926,6 +1990,11 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 				seriesRepopulated++
 				slowInsertsCount++
 			}
+			// TODO(rtm0): Possibly a bug: pending entry is added and if
+			// 1) it happens to be sync'ed to currHourMetricIDs before
+			//    updatePerDateData() is executed AND
+			// 2) that metricID hasn't been registered for that day
+			// the metric will be lost.
 			addToPendingHourEntries(hour, lTSID.TSID.MetricID)
 			continue
 		}
@@ -1954,7 +2023,7 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 		if is.getTSIDByMetricName(&lTSID.TSID, metricNameBuf, date) {
 			// Slower path - the TSID has been found in indexdb.
 
-			s.storeTSIDToCache(&lTSID, mr.MetricNameRaw)
+			s.putTSIDByMetricNameToCache(&lTSID, mr.MetricNameRaw)
 
 			r.TSID = lTSID.TSID
 			prevTSID = lTSID.TSID
@@ -1967,7 +2036,7 @@ func (s *Storage) add(rows []rawRow, dstMrs []*MetricRow, mrs []MetricRow, preci
 		// Slowest path - the TSID for the given mr.MetricNameRaw isn't found in indexdb. Create it.
 		generateTSID(&lTSID.TSID, mn)
 		createAllIndexesForMetricName(idb, mn, &lTSID.TSID, date)
-		s.storeTSIDToCache(&lTSID, mr.MetricNameRaw)
+		s.putTSIDByMetricNameToCache(&lTSID, mr.MetricNameRaw)
 		newSeriesCount++
 
 		r.TSID = lTSID.TSID
@@ -2099,7 +2168,7 @@ func (s *Storage) prefillNextIndexDB(rows []rawRow, mrs []*MetricRow) error {
 	ptwNext := s.tb.MustGetPartition(nextMonth.UnixMilli())
 	idbNext := ptwNext.pt.idb
 	defer s.tb.PutPartition(ptwNext)
-	isNext := idbNext.getIndexSearch(noDeadline)
+	isNext := idbNext.getIndexSearch()
 	defer idbNext.putIndexSearch(isNext)
 
 	var firstError error
@@ -2132,8 +2201,14 @@ func (s *Storage) prefillNextIndexDB(rows []rawRow, mrs []*MetricRow) error {
 
 		// Check whether the given metricID is already present in idbNext.
 		metricID := r.TSID.MetricID
-		if isNext.hasMetricID(metricID) {
-			continue
+		if s.disablePerDayIndex {
+			if isNext.hasMetricID(metricID) {
+				continue
+			}
+		} else {
+			if isNext.hasDateMetricID(date, metricID) {
+				continue
+			}
 		}
 
 		// Slow path: pre-fill indexes in idbNext.
@@ -2173,6 +2248,7 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 		prevDate     uint64
 		prevMetricID uint64
 	)
+	var seriesRepopulated uint64
 	var ptw *partitionWrapper
 	var idb *indexDB
 
@@ -2180,12 +2256,14 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 	hmCurrDate := hmCurr.hour / 24
 	nextDayMetricIDsCache := s.nextDayMetricIDs.Load()
 	nextDayIDBID := nextDayMetricIDsCache.idbID
+	nextDayDate := nextDayMetricIDsCache.date + 1
 	nextDayMetricIDs := &nextDayMetricIDsCache.metricIDs
 	ts := fasttime.UnixTimestamp()
 	// Start pre-populating the next per-day inverted index during the last hour of the current day.
 	// pMin linearly increases from 0 to 1 during the last hour of the day.
 	pMin := (float64(ts%(3600*24)) / 3600) - 23
 	currentHour := ts / 3600
+	firstHourOfDay := isFirstHourOfDay(ts)
 	type pendingDateMetricID struct {
 		date uint64
 		tsid *TSID
@@ -2229,14 +2307,26 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 			}
 		}
 
+		if firstHourOfDay && date == nextDayDate && nextDayMetricIDs.Has(metricID) {
+			// Fast path: the metricID has already been added to the per-day
+			// index during the next day prefill.
+			//
+			// At 00:00 UTC, nextDayMetricIDs become equivalent to
+			// currHourMetricIDs. Use it during the first hour of the day
+			// since currHourMetricIDs is not populated yet.
+			continue
+		}
+
 		if date == hmCurrDate && hmCurr.m.Has(metricID) {
 			// Fast path: the metricID is in the current hour cache.
-			// This means the metricID has been already added to per-day inverted index.
+			// This means the metricID has been already added to per-day
+			// inverted index.
 			continue
 		}
 
 		if date == hmPrevDate && hmPrev.m.Has(metricID) {
-			// Fast path: the metricID is already registered for its day on the previous hour.
+			// Fast path: the metricID is already registered for its day on the
+			// previous hour.
 			continue
 		}
 
@@ -2308,7 +2398,7 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 			}
 			ptw = s.tb.MustGetPartition(timestamp)
 			idb = ptw.pt.idb
-			is = idb.getIndexSearch(noDeadline)
+			is = idb.getIndexSearch()
 		}
 
 		if !is.hasDateMetricID(date, metricID) {
@@ -2324,6 +2414,7 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 			}
 			mn.sortTags()
 			idb.createPerDayIndexes(date, dmid.tsid, mn)
+			seriesRepopulated++
 		}
 	}
 	if ptw != nil {
@@ -2333,6 +2424,8 @@ func (s *Storage) updatePerDateData(rows []rawRow, mrs []*MetricRow, hmPrev, hmC
 		idb = nil
 		s.tb.PutPartition(ptw)
 	}
+
+	s.timeseriesRepopulated.Add(seriesRepopulated)
 
 	PutMetricName(mn)
 	return firstError
@@ -2350,12 +2443,29 @@ func fastHashUint64(x uint64) uint64 {
 // the last hour of the day when the per-day index is prefilled with the next
 // day entries (see updatePerDayData()).
 type nextDayMetricIDs struct {
-	idbID     uint64
-	date      uint64
+	// idbID is the id of the indexDB that stores the next day (date+1) metrics.
+	idbID uint64
+
+	// date is the date (usually the current date) relatively to which the next
+	// day is taken. So next day is date+1.
+	date uint64
+
+	// metricIDs is the set of metricIDs for the next day.
 	metricIDs uint64set.Set
 }
 
-func (s *Storage) updateNextDayMetricIDs(date uint64) {
+// updateNextDayMetricIDs updates s.nextDayMetricIDs with the metricIDs for the
+// date that follows the timestamp date. For example, if timestamp corresponds
+// to 2000-01-01, then s.nextDayMetricIDs holds the metricIDs for 2000-01-02.
+//
+// The s.nextDayMetricIDs.date and timestamp date must match, otherwise
+// s.nextDayMetricIDs will be reset. The only exception is the first hour of the
+// next day when s.nextDayMetricIDs is neither updated with new metricIDs nor
+// reset. During this time s.nextDayMetricIDs is used in place of
+// s.currHourMetricIDs to speed up per-day index creation.
+// See updatePerDateData().
+func (s *Storage) updateNextDayMetricIDs(timestamp uint64) {
+	date := timestamp / (3600 * 24)
 	ptw := s.tb.MustGetPartition(int64(date+1) * msecPerDay)
 	nextDayIDBID := ptw.pt.idb.id
 	s.tb.PutPartition(ptw)
@@ -2364,6 +2474,20 @@ func (s *Storage) updateNextDayMetricIDs(date uint64) {
 	pendingMetricIDs := s.pendingNextDayMetricIDs
 	s.pendingNextDayMetricIDs = &uint64set.Set{}
 	s.pendingNextDayMetricIDsLock.Unlock()
+
+	if e.date+1 == date && isFirstHourOfDay(timestamp) {
+		// Do not reset nextDayMetricIDs during the first hour of the next day
+		// to speed up the creation of per-day indexes in updatePerDateData().
+		//
+		// updatePerDateData() relies on currHourMetricIDs and
+		// prevHourMetricIDs contents to decide whether the per-day index
+		// entries have already been created. At exactly 00:00 UTC (and some
+		// time after it) currHourMetricIDs is empty and prevHourMetricIDs
+		// cannot be used because it contains metricIDs for the previous
+		// day.
+		return
+	}
+
 	// Not comparing indexDB IDs because different idb ids imply different date.
 	if pendingMetricIDs.Len() == 0 && e.date == date {
 		// Fast path: nothing to update.
@@ -2384,7 +2508,8 @@ func (s *Storage) updateNextDayMetricIDs(date uint64) {
 		pendingMetricIDs.Union(&e.metricIDs)
 	} else {
 		// Do not add pendingMetricIDs from the previous day to the current day,
-		// since this may result in missing registration of the metricIDs in the per-day inverted index.
+		// since this may result in missing registration of the metricIDs in the
+		// per-day inverted index.
 		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3309
 		pendingMetricIDs = &uint64set.Set{}
 	}
@@ -2454,13 +2579,13 @@ type legacyTSID struct {
 	_ uint64
 }
 
-func (s *Storage) getTSIDFromCache(dst *legacyTSID, metricName []byte) bool {
+func (s *Storage) getTSIDByMetricNameFromCache(dst *legacyTSID, metricName []byte) bool {
 	buf := (*[unsafe.Sizeof(*dst)]byte)(unsafe.Pointer(dst))[:]
 	buf = s.tsidCache.Get(buf[:0], metricName)
 	return uintptr(len(buf)) == unsafe.Sizeof(*dst)
 }
 
-func (s *Storage) storeTSIDToCache(tsid *legacyTSID, metricName []byte) {
+func (s *Storage) putTSIDByMetricNameToCache(tsid *legacyTSID, metricName []byte) {
 	buf := (*[unsafe.Sizeof(*tsid)]byte)(unsafe.Pointer(tsid))[:]
 	s.tsidCache.Set(metricName, buf)
 }
@@ -2498,14 +2623,8 @@ func (s *Storage) wasMetricIDMissingBefore(metricID uint64) bool {
 	return ct > deleteDeadline
 }
 
-// MetricNamesStatsResponse contains metric names usage stats API response
-type MetricNamesStatsResponse = metricnamestats.StatsResult
-
-// MetricNamesStatsRecord represents record at MetricNamesStatsResponse
-type MetricNamesStatsRecord = metricnamestats.StatRecord
-
 // GetMetricNamesStats returns metric names usage stats with given limit and le predicate
-func (s *Storage) GetMetricNamesStats(_ *querytracer.Tracer, limit, le int, matchPattern string) MetricNamesStatsResponse {
+func (s *Storage) GetMetricNamesStats(_ context.Context, _ *querytracer.Tracer, limit, le int, matchPattern string) metricnamestats.StatsResult {
 	return s.metricsTracker.GetStats(limit, le, matchPattern)
 }
 
@@ -2515,7 +2634,7 @@ func (s *Storage) ResetMetricNamesStats(_ *querytracer.Tracer) {
 }
 
 // GetMetadataRows returns time series metric names metadata for the given args
-func (s *Storage) GetMetadataRows(qt *querytracer.Tracer, limit int, metricName string) []*metricsmetadata.Row {
+func (s *Storage) GetMetadataRows(_ context.Context, qt *querytracer.Tracer, limit int, metricName string) []*metricsmetadata.Row {
 	var (
 		res []*metricsmetadata.Row
 	)

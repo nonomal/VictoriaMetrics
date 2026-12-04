@@ -1,4 +1,4 @@
-import { MetricBase } from "../api/types";
+import { MetricBase, TenantInfo } from "../api/types";
 export * from "./uplot";
 
 declare global {
@@ -84,14 +84,13 @@ export interface RelativeTimeOption {
   isDefault?: boolean;
 }
 
-export interface TopQuery {
-  accountID: number;
+export interface TopQuery extends TenantInfo {
   avgDurationSeconds: number;
   count: number;
-  projectID: number;
   query: string;
   timeRangeSeconds: number;
   sumDurationSeconds: number;
+  avgMemoryBytes: number;
   timeRange: string;
   url?: string;
 }
@@ -107,6 +106,7 @@ export interface TopQueriesData extends TopQueryStats {
   topByAvgDuration: TopQuery[];
   topByCount: TopQuery[];
   topBySumDuration: TopQuery[];
+  topByAvgMemoryUsage: TopQuery[];
   error?: string;
 }
 
@@ -146,7 +146,9 @@ export interface RelabelStep {
   outLabels: string;
   errors: {
     inLabels: string;
+    inLabelsMsg: string;
     outLabels: string;
+    outLabelsMsg: string;
   };
 }
 
@@ -157,7 +159,7 @@ export interface RelabelData {
   steps: RelabelStep[];
 }
 
-export interface ActiveQueriesType {
+export interface ActiveQueriesType extends TenantInfo {
   duration: string;
   end: number;
   start: number;
@@ -167,6 +169,9 @@ export interface ActiveQueriesType {
   step: number;
   args?: string;
   data?: string;
+  account_id?: string;
+  project_id?: string;
+  is_multitenant?: boolean;
 }
 
 export enum QueryContextType {
@@ -228,6 +233,7 @@ export interface Rule {
   debug: boolean;
   updates: RuleUpdate[];
   max_updates_entries: number;
+  states: Record<string, number>;
 }
 
 interface RuleUpdate {

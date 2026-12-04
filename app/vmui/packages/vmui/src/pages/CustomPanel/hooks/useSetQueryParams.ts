@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
 import { useTimeDispatch, useTimeState } from "../../../state/time/TimeStateContext";
 import { useCustomPanelDispatch, useCustomPanelState } from "../../../state/customPanel/CustomPanelStateContext";
-import { useAppDispatch, useAppState } from "../../../state/common/StateContext";
 import { useQueryDispatch, useQueryState } from "../../../state/query/QueryStateContext";
 import { displayTypeTabs } from "../DisplayTypeSwitch";
-import { useGraphDispatch, useGraphState } from "../../../state/graph/GraphStateContext";
 import { useSearchParams } from "react-router-dom";
 import { useCallback } from "preact/compat";
 import { getInitialDisplayType } from "../../../state/customPanel/reducer";
@@ -15,16 +13,12 @@ import { arrayEquals } from "../../../utils/array";
 import { isEqualURLSearchParams } from "../../../utils/url";
 
 export const useSetQueryParams = () => {
-  const { tenantId } = useAppState();
   const { displayType } = useCustomPanelState();
   const { query } = useQueryState();
-  const { duration, relativeTime, period: { date, step } } = useTimeState();
-  const { customStep } = useGraphState();
+  const { duration, relativeTime, period: { date } } = useTimeState();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const dispatch = useAppDispatch();
   const timeDispatch = useTimeDispatch();
-  const graphDispatch = useGraphDispatch();
   const queryDispatch = useQueryDispatch();
   const customPanelDispatch = useCustomPanelDispatch();
 
@@ -63,18 +57,9 @@ export const useSetQueryParams = () => {
         newSearchParams.set("expr.hide", exprHide);
       }
 
-      const stepFromUrl = searchParams.get(`${group}.step_input`) || step;
-      if (stepFromUrl && (stepFromUrl !== customStep)) {
-        newSearchParams.set(`${group}.step_input`, customStep);
-      }
-
       const displayTypeCode = `${displayTypeTabs.find(t => t.value === displayType)?.prometheusCode || 0}`;
       if (searchParams.get(`${group}.tab`) !== displayTypeCode) {
         newSearchParams.set(`${group}.tab`, `${displayTypeCode}`);
-      }
-
-      if (searchParams.get(`${group}.tenantID`) !== tenantId && tenantId) {
-        newSearchParams.set(`${group}.tenantID`, tenantId);
       }
     });
 
@@ -89,7 +74,7 @@ export const useSetQueryParams = () => {
 
     if (isEqualURLSearchParams(newSearchParams, searchParams) || !newSearchParams.size) return;
     setSearchParams(newSearchParams);
-  }, [tenantId, displayType, query, duration, relativeTime, date, step, customStep]);
+  }, [displayType, query, duration, relativeTime, date, searchParams, isPopstate]);
 
   useEffect(() => {
     const timer = setTimeout(setterSearchParams, 200);
@@ -114,26 +99,12 @@ export const useSetQueryParams = () => {
       customPanelDispatch({ type: "SET_DISPLAY_TYPE", payload: displayTypeFromUrl });
     }
 
-    const tenantIdFromUrl = searchParams.get("g0.tenantID") || "";
-    if (tenantIdFromUrl !== tenantId) {
-      dispatch({ type: "SET_TENANT_ID", payload: tenantIdFromUrl });
-    }
-
     const queryFromUrl = getQueryArray();
     if (!arrayEquals(queryFromUrl, query)) {
       queryDispatch({ type: "SET_QUERY", payload: queryFromUrl });
       timeDispatch({ type: "RUN_QUERY" });
     }
 
-    // Timer prevents customStep reset on time range change.
-    const timer = setTimeout(() => {
-      const customStepFromUrl = searchParams.get("g0.step_input") || step;
-      if (customStepFromUrl && customStepFromUrl !== customStep) {
-        graphDispatch({ type: "SET_CUSTOM_STEP", payload: customStepFromUrl });
-      }
-    }, 50);
-
-    return () => clearTimeout(timer);
   }, [searchParams, isPopstate]);
 
   useEventListener("popstate", () => {

@@ -2,44 +2,34 @@ import * as path from "path";
 
 import { defineConfig, ProxyOptions } from "vite";
 import preact from "@preact/preset-vite";
-import dynamicIndexHtmlPlugin from "./config/plugins/dynamicIndexHtml";
 
 const getProxy = (): Record<string, ProxyOptions> | undefined => {
-  const playground = process.env.PLAYGROUND;
+  const playground = process.env.PLAYGROUND?.toLowerCase();
 
-  switch (playground) {
-    case "METRICS": {
-      return {
-        "^/(api|vmalert)/.*": {
-          target: "https://play.victoriametrics.com/select/0/prometheus",
-          changeOrigin: true,
-          configure: (proxy) => {
-            proxy.on("error", (err) => {
-              console.error("[proxy error]", err.message);
-            });
-          },
-        },
-        "/vmui/config.json": {
-          target: "https://play.victoriametrics.com/select/0",
-          changeOrigin: true,
-          configure: (proxy) => {
-            proxy.on("error", (err) => {
-              console.error("[proxy error]", err.message);
-            });
-          },
-        },
-      };
-    }
-    default: {
-      return undefined;
-    }
+  if (playground !== "true") {
+    return undefined;
   }
+
+  const commonProxy: ProxyOptions = {
+    target: "https://play.victoriametrics.com/select/0",
+    changeOrigin: true,
+    configure: (proxy) => {
+      proxy.on("error", (err) => {
+        console.error("[proxy error]", err.message);
+      });
+    },
+  };
+
+  return {
+    "^/prometheus/.*": { ...commonProxy },
+    "/prometheus/vmui/config.json": { ...commonProxy },
+  };
 };
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(() => {
   return {
     base: "",
-    plugins: [preact(), dynamicIndexHtmlPlugin({ mode })],
+    plugins: [preact()],
     assetsInclude: ["**/*.md"],
     server: {
       open: true,
@@ -59,6 +49,13 @@ export default defineConfig(({ mode }) => {
             if (id.includes("node_modules")) {
               return "vendor";
             }
+          },
+          assetFileNames: (assetInfo) => {
+            if (assetInfo.names.includes("favicon.svg")) {
+              return "assets/favicon.svg";
+            }
+
+            return "assets/[name]-[hash][extname]";
           },
         },
       },

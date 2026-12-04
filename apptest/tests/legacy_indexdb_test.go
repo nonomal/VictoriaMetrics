@@ -2,7 +2,6 @@ package tests
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -11,27 +10,24 @@ import (
 	at "github.com/VictoriaMetrics/VictoriaMetrics/apptest"
 )
 
-var (
-	legacyVmsinglePath  = os.Getenv("VM_LEGACY_VMSINGLE_PATH")
-	legacyVmstoragePath = os.Getenv("VM_LEGACY_VMSTORAGE_PATH")
-)
-
-type testLegacyDeleteSeriesOpts struct {
-	startLegacySUT func() at.PrometheusWriteQuerier
-	startNewSUT    func() at.PrometheusWriteQuerier
-	stopLegacySUT  func()
-	stopNewSUT     func()
+type testLegacy132Opts struct {
+	startLegacySUT     func() at.PrometheusWriteQuerier
+	startNewSUT        func() at.PrometheusWriteQuerier
+	stopLegacySUT      func()
+	stopNewSUT         func()
+	storageDataPaths   []string
+	snapshotCreateURLs func(at.PrometheusWriteQuerier) []string
 }
 
-func TestLegacySingleDeleteSeries(t *testing.T) {
+func TestLegacy132SingleDeleteSeries(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storageDataPath := filepath.Join(tc.Dir(), "vmsingle")
 
-	opts := testLegacyDeleteSeriesOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartVmsingleAt("vmsingle-legacy", legacyVmsinglePath, []string{
+			return tc.MustStartVmsingle_v1_132_0("vmsingle-legacy", []string{
 				"-storageDataPath=" + storageDataPath,
 				"-retentionPeriod=100y",
 				"-search.maxStalenessInterval=1m",
@@ -52,27 +48,25 @@ func TestLegacySingleDeleteSeries(t *testing.T) {
 		},
 	}
 
-	testLegacyDeleteSeries(tc, opts)
+	testLegacy132DeleteSeries(tc, opts)
 }
 
-func TestLegacyClusterDeleteSeries(t *testing.T) {
+func TestLegacy132ClusterDeleteSeries(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storage1DataPath := filepath.Join(tc.Dir(), "vmstorage1")
 	storage2DataPath := filepath.Join(tc.Dir(), "vmstorage2")
 
-	opts := testLegacyDeleteSeriesOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartCluster(&at.ClusterOptions{
+			return tc.MustStartCluster_v1_132_0(&at.ClusterOptions{
 				Vmstorage1Instance: "vmstorage1-legacy",
-				Vmstorage1Binary:   legacyVmstoragePath,
 				Vmstorage1Flags: []string{
 					"-storageDataPath=" + storage1DataPath,
 					"-retentionPeriod=100y",
 				},
 				Vmstorage2Instance: "vmstorage2-legacy",
-				Vmstorage2Binary:   legacyVmstoragePath,
 				Vmstorage2Flags: []string{
 					"-storageDataPath=" + storage2DataPath,
 					"-retentionPeriod=100y",
@@ -119,10 +113,10 @@ func TestLegacyClusterDeleteSeries(t *testing.T) {
 		},
 	}
 
-	testLegacyDeleteSeries(tc, opts)
+	testLegacy132DeleteSeries(tc, opts)
 }
 
-func testLegacyDeleteSeries(tc *at.TestCase, opts testLegacyDeleteSeriesOpts) {
+func testLegacy132DeleteSeries(tc *at.TestCase, opts testLegacy132Opts) {
 	t := tc.T()
 
 	type want struct {
@@ -191,7 +185,7 @@ func testLegacyDeleteSeries(tc *at.TestCase, opts testLegacyDeleteSeriesOpts) {
 
 	// - start legacy vmsingle
 	// - insert data1
-	// - confirm that metric names and samples are searcheable
+	// - confirm that metric names and samples are searchable
 	// - stop legacy vmsingle
 	const step = 24 * 3600 * 1000 // 24h
 	start1 := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
@@ -204,17 +198,17 @@ func testLegacyDeleteSeries(tc *at.TestCase, opts testLegacyDeleteSeriesOpts) {
 	opts.stopLegacySUT()
 
 	// - start new vmsingle
-	// - confirm that data1 metric names and samples are searcheable
+	// - confirm that data1 metric names and samples are searchable
 	// - delete data1
-	// - confirm that data1 metric names and samples are not searcheable anymore
+	// - confirm that data1 metric names and samples are not searchable anymore
 	// - insert data2 (same metric names, different dates)
-	// - confirm that metric names become searcheable again
-	// - confirm that data1 samples are not searchable and data2 samples are searcheable
+	// - confirm that metric names become searchable again
+	// - confirm that data1 samples are not searchable and data2 samples are searchable
 
 	newSUT := opts.startNewSUT()
 	assertSearchResults(newSUT, `{__name__=~".*"}`, start1, end1, "1d", want1)
 
-	newSUT.APIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
+	newSUT.PrometheusAPIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
 	wantNoResults := &want{
 		series:       []map[string]string{},
 		queryResults: []*at.QueryResult{},
@@ -230,7 +224,7 @@ func testLegacyDeleteSeries(tc *at.TestCase, opts testLegacyDeleteSeriesOpts) {
 
 	// - restart new vmsingle
 	// - confirm that metric names still searchable, data1 samples are not
-	//   searchable, and data2 samples are searcheable
+	//   searchable, and data2 samples are searchable
 
 	opts.stopNewSUT()
 	newSUT = opts.startNewSUT()
@@ -238,24 +232,15 @@ func testLegacyDeleteSeries(tc *at.TestCase, opts testLegacyDeleteSeriesOpts) {
 	opts.stopNewSUT()
 }
 
-type testLegacyBackupRestoreOpts struct {
-	startLegacySUT     func() at.PrometheusWriteQuerier
-	startNewSUT        func() at.PrometheusWriteQuerier
-	stopLegacySUT      func()
-	stopNewSUT         func()
-	storageDataPaths   []string
-	snapshotCreateURLs func(at.PrometheusWriteQuerier) []string
-}
-
-func TestLegacySingleBackupRestore(t *testing.T) {
+func TestLegacy132SingleBackupRestore(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storageDataPath := filepath.Join(tc.Dir(), "vmsingle")
 
-	opts := testLegacyBackupRestoreOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartVmsingleAt("vmsingle-legacy", legacyVmsinglePath, []string{
+			return tc.MustStartVmsingle_v1_132_0("vmsingle-legacy", []string{
 				"-storageDataPath=" + storageDataPath,
 				"-retentionPeriod=100y",
 				"-search.disableCache=true",
@@ -286,27 +271,25 @@ func TestLegacySingleBackupRestore(t *testing.T) {
 		},
 	}
 
-	testLegacyBackupRestore(tc, opts)
+	testLegacy132BackupRestore(tc, opts)
 }
 
-func TestLegacyClusterBackupRestore(t *testing.T) {
+func TestLegacy132ClusterBackupRestore(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storage1DataPath := filepath.Join(tc.Dir(), "vmstorage1")
 	storage2DataPath := filepath.Join(tc.Dir(), "vmstorage2")
 
-	opts := testLegacyBackupRestoreOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartCluster(&at.ClusterOptions{
+			return tc.MustStartCluster_v1_132_0(&at.ClusterOptions{
 				Vmstorage1Instance: "vmstorage1-legacy",
-				Vmstorage1Binary:   legacyVmstoragePath,
 				Vmstorage1Flags: []string{
 					"-storageDataPath=" + storage1DataPath,
 					"-retentionPeriod=100y",
 				},
 				Vmstorage2Instance: "vmstorage2-legacy",
-				Vmstorage2Binary:   legacyVmstoragePath,
 				Vmstorage2Flags: []string{
 					"-storageDataPath=" + storage2DataPath,
 					"-retentionPeriod=100y",
@@ -365,10 +348,10 @@ func TestLegacyClusterBackupRestore(t *testing.T) {
 		},
 	}
 
-	testLegacyBackupRestore(tc, opts)
+	testLegacy132BackupRestore(tc, opts)
 }
 
-func testLegacyBackupRestore(tc *at.TestCase, opts testLegacyBackupRestoreOpts) {
+func testLegacy132BackupRestore(tc *at.TestCase, opts testLegacy132Opts) {
 	t := tc.T()
 
 	const msecPerMinute = 60 * 1000
@@ -568,22 +551,15 @@ func testLegacyBackupRestore(tc *at.TestCase, opts testLegacyBackupRestoreOpts) 
 	opts.stopNewSUT()
 }
 
-type testLegacyDowngradeOpts struct {
-	startLegacySUT func() at.PrometheusWriteQuerier
-	startNewSUT    func() at.PrometheusWriteQuerier
-	stopLegacySUT  func()
-	stopNewSUT     func()
-}
-
-func TestLegacySingleDowngrade(t *testing.T) {
+func TestLegacy132SingleDowngrade(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storageDataPath := filepath.Join(tc.Dir(), "vmsingle")
 
-	opts := testLegacyDowngradeOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartVmsingleAt("vmsingle-legacy", legacyVmsinglePath, []string{
+			return tc.MustStartVmsingle_v1_132_0("vmsingle-legacy", []string{
 				"-storageDataPath=" + storageDataPath,
 				"-retentionPeriod=100y",
 				"-search.disableCache=true",
@@ -606,27 +582,25 @@ func TestLegacySingleDowngrade(t *testing.T) {
 		},
 	}
 
-	testLegacyDowngrade(tc, opts)
+	testLegacy132Downgrade(tc, opts)
 }
 
-func TestLegacyClusterDowngrade(t *testing.T) {
+func TestLegacy132ClusterDowngrade(t *testing.T) {
 	tc := at.NewTestCase(t)
 	defer tc.Stop()
 
 	storage1DataPath := filepath.Join(tc.Dir(), "vmstorage1")
 	storage2DataPath := filepath.Join(tc.Dir(), "vmstorage2")
 
-	opts := testLegacyDowngradeOpts{
+	opts := testLegacy132Opts{
 		startLegacySUT: func() at.PrometheusWriteQuerier {
-			return tc.MustStartCluster(&at.ClusterOptions{
+			return tc.MustStartCluster_v1_132_0(&at.ClusterOptions{
 				Vmstorage1Instance: "vmstorage1-legacy",
-				Vmstorage1Binary:   legacyVmstoragePath,
 				Vmstorage1Flags: []string{
 					"-storageDataPath=" + storage1DataPath,
 					"-retentionPeriod=100y",
 				},
 				Vmstorage2Instance: "vmstorage2-legacy",
-				Vmstorage2Binary:   legacyVmstoragePath,
 				Vmstorage2Flags: []string{
 					"-storageDataPath=" + storage2DataPath,
 					"-retentionPeriod=100y",
@@ -675,10 +649,10 @@ func TestLegacyClusterDowngrade(t *testing.T) {
 		},
 	}
 
-	testLegacyDowngrade(tc, opts)
+	testLegacy132Downgrade(tc, opts)
 }
 
-func testLegacyDowngrade(tc *at.TestCase, opts testLegacyDowngradeOpts) {
+func testLegacy132Downgrade(tc *at.TestCase, opts testLegacy132Opts) {
 	t := tc.T()
 
 	type want struct {
@@ -841,9 +815,16 @@ func testLegacyDowngrade(tc *at.TestCase, opts testLegacyDowngradeOpts) {
 		})
 	}
 
-	wantEmpty := want{
+	wantEmptyLegacy := want{
 		series:            []map[string]string{},
 		labels:            []string{"__name__"},
+		labelValues:       []string{},
+		queryResults:      []*at.QueryResult{},
+		queryRangeResults: []*at.QueryResult{},
+	}
+	wantEmpty := want{
+		series:            []map[string]string{},
+		labels:            []string{},
 		labelValues:       []string{},
 		queryResults:      []*at.QueryResult{},
 		queryRangeResults: []*at.QueryResult{},
@@ -877,8 +858,8 @@ func testLegacyDowngrade(tc *at.TestCase, opts testLegacyDowngradeOpts) {
 	// Ingest legacy2 records, ensure the queries return only legacy2.
 	legacySUT = opts.startLegacySUT()
 	assertQueries(legacySUT, `{__name__=~".*"}`, wantLegacy1, numMetrics)
-	legacySUT.APIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
-	assertQueries(legacySUT, `{__name__=~".*"}`, wantEmpty, numMetrics)
+	legacySUT.PrometheusAPIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
+	assertQueries(legacySUT, `{__name__=~".*"}`, wantEmptyLegacy, numMetrics)
 	legacySUT.PrometheusAPIV1ImportPrometheus(t, legacy2Data, at.QueryOpts{})
 	legacySUT.ForceFlush(t)
 	// series count includes deleted metrics
@@ -891,7 +872,7 @@ func testLegacyDowngrade(tc *at.TestCase, opts testLegacyDowngradeOpts) {
 	newSUT = opts.startNewSUT()
 	// series count includes deleted metrics
 	assertQueries(newSUT, `{__name__=~".*"}`, wantLegacy2New1, 3*numMetrics)
-	newSUT.APIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
+	newSUT.PrometheusAPIV1AdminTSDBDeleteSeries(t, `{__name__=~".*"}`, at.QueryOpts{})
 	// series count includes deleted metrics
 	assertQueries(newSUT, `{__name__=~".*"}`, wantEmpty, 3*numMetrics)
 	opts.stopNewSUT()

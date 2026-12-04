@@ -13,6 +13,13 @@ import (
 	cgo "github.com/valyala/gozstd"
 )
 
+func TestCompressLevelEmpty(t *testing.T) {
+	compressed := CompressLevel(nil, nil, 5)
+	if len(compressed) != 0 {
+		t.Fatalf("expected empty output for empty input; got %x", compressed)
+	}
+}
+
 func TestDecomrpessLimitedOK(t *testing.T) {
 	f := func(compressedData []byte, limit int) {
 		t.Helper()
@@ -79,7 +86,7 @@ func TestCompressDecompress(t *testing.T) {
 
 	r := rand.New(rand.NewSource(1))
 	var b []byte
-	for i := 0; i < 64*1024; i++ {
+	for range 64 * 1024 {
 		b = append(b, byte(r.Int31n(256)))
 	}
 	testCrossCompressDecompress(t, b)

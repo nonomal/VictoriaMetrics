@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -42,24 +44,32 @@ import (
 var (
 	storagePath    string
 	httpListenAddr string
-	// insert series from 1970-01-01T00:00:00
-	testStartTime          = time.Unix(0, 0).UTC()
-	testLogLevel           = "ERROR"
-	disableAlertgroupLabel bool
+	// Insert series from 2000-01-01T00:00:00.
+	testStartTime               = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	testLogLevel                = "ERROR"
+	disableAlertgroupLabel      bool
+	respectGroupIntervalEnabled bool
 )
+
+func durationToTime(pd *promutil.Duration) time.Time {
+	if pd == nil {
+		return testStartTime
+	}
+	return testStartTime.Add(pd.Duration())
+}
 
 const (
 	testStoragePath = "vmalert-unittest"
 )
 
 // UnitTest runs unittest for files
-func UnitTest(files []string, disableGroupLabel bool, externalLabels []string, externalURL, httpListenPort, logLevel string) bool {
+func UnitTest(files []string, disableGroupLabel bool, externalLabels []string, externalURL, httpListenPort, logLevel string, respectGroupInterval bool) bool {
 	if logLevel != "" {
 		testLogLevel = logLevel
 	}
 	eu, err := url.Parse(externalURL)
 	if err != nil {
-		logger.Fatalf("failed to parse external URL: %w", err)
+		logger.Fatalf("failed to parse external URL: %s", err)
 	}
 	if err := templates.Load([]string{}, *eu); err != nil {
 		logger.Fatalf("failed to load template: %v", err)
@@ -106,12 +116,15 @@ func UnitTest(files []string, disableGroupLabel bool, externalLabels []string, e
 	storagePath = tmpFolder
 	processFlags()
 	vminsert.Init()
-	vmselect.Init()
+	const maxConcurrentRequests = 4
+	maxQueueDuration := 5 * time.Second
+	vmselect.Init(maxConcurrentRequests, maxQueueDuration)
 	// storagePath will be created again when closing vmselect, so remove it again.
 	defer fs.MustRemoveDir(storagePath)
 	defer vminsert.Stop()
 	defer vmselect.Stop()
 	disableAlertgroupLabel = disableGroupLabel
+	respectGroupIntervalEnabled = respectGroupInterval
 
 	testfiles, err := vmalertconfig.ReadFromFS(files)
 	if err != nil {
@@ -277,7 +290,9 @@ func processFlags() {
 }
 
 func setUp() {
-	vmstorage.Init(promql.ResetRollupResultCacheIfNeeded)
+	const maxConcurrentRequests = 4
+	maxQueueDuration := 5 * time.Second
+	vmstorage.Init(maxConcurrentRequests, maxQueueDuration, promql.ResetRollupResultCacheIfNeeded)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	readyCheckFunc := func() bool {
@@ -324,11 +339,11 @@ func (tg *testGroup) test(evalInterval time.Duration, groupOrderMap map[string]i
 
 	q, err := datasource.Init(nil)
 	if err != nil {
-		return []error{fmt.Errorf("failed to init datasource: %v", err)}
+		return []error{fmt.Errorf("failed to init datasource: %w", err)}
 	}
 	rw, err := remotewrite.NewDebugClient()
 	if err != nil {
-		return []error{fmt.Errorf("failed to init wr: %v", err)}
+		return []error{fmt.Errorf("failed to init wr: %w", err)}
 	}
 
 	alertEvalTimesMap := map[time.Duration]struct{}{}
@@ -348,37 +363,51 @@ func (tg *testGroup) test(evalInterval time.Duration, groupOrderMap map[string]i
 	for k := range alertEvalTimesMap {
 		alertEvalTimes = append(alertEvalTimes, k)
 	}
-	sort.Slice(alertEvalTimes, func(i, j int) bool {
-		return alertEvalTimes[i] < alertEvalTimes[j]
-	})
+	slices.Sort(alertEvalTimes)
 
 	// sort group eval order according to the given "group_eval_order".
 	sort.Slice(testGroups, func(i, j int) bool {
 		return groupOrderMap[testGroups[i].Name] < groupOrderMap[testGroups[j].Name]
 	})
 
+	// Groups without `interval` get defaultInterval when created. With
+	// respectGroupInterval the evaluation follows that value, so it must match
+	// evalInterval; otherwise groups are evaluated on evalInterval regardless.
+	defaultInterval := time.Minute
+	if respectGroupIntervalEnabled {
+		defaultInterval = evalInterval
+	}
+
 	// create groups with given rule
 	var groups []*rule.Group
+	var groupIntervals []time.Duration
 	for _, group := range testGroups {
 		mergedExternalLabels := make(map[string]string)
-		for k, v := range tg.ExternalLabels {
-			mergedExternalLabels[k] = v
-		}
-		for k, v := range externalLabels {
-			mergedExternalLabels[k] = v
-		}
-		ng := rule.NewGroup(group, q, time.Minute, mergedExternalLabels)
+		maps.Copy(mergedExternalLabels, tg.ExternalLabels)
+		maps.Copy(mergedExternalLabels, externalLabels)
+		ng := rule.NewGroup(group, q, defaultInterval, mergedExternalLabels)
 		ng.Init()
 		groups = append(groups, ng)
+
+		interval := evalInterval
+		if respectGroupIntervalEnabled {
+			interval = ng.Interval
+		}
+		groupIntervals = append(groupIntervals, interval)
 	}
+
+	// nextEval holds the next timestamp at which each group has to be evaluated,
+	// so the loop below walks the union of the groups' evaluation timestamps
+	nextEval := make([]time.Time, len(groups))
 
 	evalIndex := 0
 	maxEvalTime := testStartTime.Add(tg.maxEvalTime())
-	for ts := testStartTime; ts.Before(maxEvalTime) || ts.Equal(maxEvalTime); ts = ts.Add(evalInterval) {
-		for _, g := range groups {
-			if len(g.Rules) == 0 {
+	for ts := testStartTime; ts.Before(maxEvalTime) || ts.Equal(maxEvalTime); {
+		for i, g := range groups {
+			if len(g.Rules) == 0 || nextEval[i].After(ts) {
 				continue
 			}
+			nextEval[i] = ts.Add(groupIntervals[i])
 			errs := g.ExecOnce(context.Background(), rw, ts)
 			for err := range errs {
 				if err != nil {
@@ -388,13 +417,24 @@ func (tg *testGroup) test(evalInterval time.Duration, groupOrderMap map[string]i
 				}
 			}
 			// flush series after each group evaluation
-			vmstorage.Storage.DebugFlush()
+			vmstorage.DebugFlush()
+		}
+
+		// the next timestamp any of the groups has to be evaluated at
+		nextTS := maxEvalTime.Add(time.Nanosecond)
+		for i, g := range groups {
+			if len(g.Rules) == 0 {
+				continue
+			}
+			if nextEval[i].Before(nextTS) {
+				nextTS = nextEval[i]
+			}
 		}
 
 		// check alert_rule_test case at every eval time
 		for evalIndex < len(alertEvalTimes) {
 			if ts.Sub(testStartTime) > alertEvalTimes[evalIndex] ||
-				alertEvalTimes[evalIndex] >= ts.Add(evalInterval).Sub(testStartTime) {
+				alertEvalTimes[evalIndex] >= nextTS.Sub(testStartTime) {
 				break
 			}
 			gotAlertsMap := map[string]map[string]labelsAndAnnotations{}
@@ -468,6 +508,7 @@ func (tg *testGroup) test(evalInterval time.Duration, groupOrderMap map[string]i
 			evalIndex++
 		}
 
+		ts = nextTS
 	}
 
 	checkErrs = append(checkErrs, checkMetricsqlCase(tg.MetricsqlExprTests, q)...)

@@ -1,7 +1,7 @@
-import { FC, useState, useRef, useEffect, useMemo } from "preact/compat";
+import { FC, useState, useRef, useMemo } from "preact/compat";
 import { useAppDispatch, useAppState } from "../../../../state/common/StateContext";
 import { useTimeDispatch } from "../../../../state/time/TimeStateContext";
-import { ArrowDownIcon, StorageIcon } from "../../../Main/Icons";
+import { ArrowDownIcon, RefreshIcon, StorageIcon } from "../../../Main/Icons";
 import Button from "../../../Main/Button/Button";
 import "./style.scss";
 import classNames from "classnames";
@@ -10,16 +10,21 @@ import { getAppModeEnable } from "../../../../utils/app-mode";
 import Tooltip from "../../../Main/Tooltip/Tooltip";
 import useDeviceDetect from "../../../../hooks/useDeviceDetect";
 import TextField from "../../../Main/TextField/TextField";
-import { getTenantIdFromUrl, replaceTenantId } from "../../../../utils/tenants";
+import { replaceTenantId } from "../../../../utils/tenants";
 import useBoolean from "../../../../hooks/useBoolean";
+import { useFetchAccountIds } from "./hooks/useFetchAccountIds";
+import Alert from "../../../Main/Alert/Alert";
 
-const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
+const TenantsConfiguration: FC = () => {
   const appModeEnable = getAppModeEnable();
   const { isMobile } = useDeviceDetect();
 
-  const { tenantId: tenantIdState, serverUrl } = useAppState();
+  const { tenantId, serverUrl } = useAppState();
   const dispatch = useAppDispatch();
   const timeDispatch = useTimeDispatch();
+
+  const { accountIds, fetchAccountIds, cancelFetchAccountIds, isLoading, error } = useFetchAccountIds();
+  const showResults = !isLoading && !error;
 
   const [search, setSearch] = useState("");
   const optionsButtonRef = useRef<HTMLDivElement>(null);
@@ -35,41 +40,38 @@ const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
     try {
       const regexp = new RegExp(search, "i");
       const found = accountIds.filter((item) => regexp.test(item));
-      return found.sort((a,b) => (a.match(regexp)?.index || 0) - (b.match(regexp)?.index || 0));
+      return found.sort((a, b) => (a.match(regexp)?.index || 0) - (b.match(regexp)?.index || 0));
     } catch (e) {
       return [];
     }
   }, [search, accountIds]);
 
-  const showTenantSelector = useMemo(() => {
-    const emptyAccountIds = !accountIds.length;
-    const onlyDefaultTenant = accountIds.length === 1 && accountIds[0] === "0:0";
-    return !emptyAccountIds && !onlyDefaultTenant;
-  }, [accountIds]);
-
-  const createHandlerChange = (value: string) => () => {
-    const tenant = value;
-    dispatch({ type: "SET_TENANT_ID", payload: tenant });
-    if (serverUrl) {
-      const updateServerUrl = replaceTenantId(serverUrl, tenant);
-      if (updateServerUrl === serverUrl) return;
-      dispatch({ type: "SET_SERVER", payload: updateServerUrl });
-      timeDispatch({ type: "RUN_QUERY" });
-    }
+  const handleClose = () => {
+    cancelFetchAccountIds();
     handleCloseOptions();
   };
 
-  useEffect(() => {
-    const id = getTenantIdFromUrl(serverUrl);
+  const createHandlerChange = (value: string) => () => {
+    const updateServerUrl = replaceTenantId(serverUrl, value);
+    if (updateServerUrl === serverUrl) return;
 
-    if (tenantIdState && tenantIdState !== id) {
-      createHandlerChange(tenantIdState)();
-    } else {
-      createHandlerChange(id)();
+    dispatch({ type: "SET_SERVER", payload: updateServerUrl });
+    timeDispatch({ type: "RUN_QUERY" });
+    handleClose();
+  };
+
+  const handleToggleOptions = () => {
+    if (openOptions) {
+      handleClose();
+      return;
     }
-  }, [serverUrl]);
 
-  if (!showTenantSelector) return null;
+    setSearch("");
+    void fetchAccountIds();
+    toggleOpenOptions();
+  };
+
+  if (!tenantId) return null;
 
   return (
     <div className="vm-tenant-input">
@@ -78,12 +80,12 @@ const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
           {isMobile ? (
             <div
               className="vm-mobile-option"
-              onClick={toggleOpenOptions}
+              onClick={handleToggleOptions}
             >
               <span className="vm-mobile-option__icon"><StorageIcon/></span>
               <div className="vm-mobile-option-text">
                 <span className="vm-mobile-option-text__label">Tenant ID</span>
-                <span className="vm-mobile-option-text__value">{tenantIdState}</span>
+                <span className="vm-mobile-option-text__value">{tenantId}</span>
               </div>
               <span className="vm-mobile-option__arrow"><ArrowDownIcon/></span>
             </div>
@@ -104,9 +106,9 @@ const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
                   <ArrowDownIcon/>
                 </div>
               )}
-              onClick={toggleOpenOptions}
+              onClick={handleToggleOptions}
             >
-              {tenantIdState}
+              {tenantId}
             </Button>
           )}
         </div>
@@ -114,7 +116,7 @@ const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
       <Popper
         open={openOptions}
         placement="bottom-right"
-        onClose={handleCloseOptions}
+        onClose={handleClose}
         buttonRef={optionsButtonRef}
         title={isMobile ? "Define Tenant ID" : undefined}
       >
@@ -124,21 +126,35 @@ const TenantsConfiguration: FC<{accountIds: string[]}> = ({ accountIds }) => {
             "vm-list vm-tenant-input-list_mobile": isMobile,
           })}
         >
-          <div className="vm-tenant-input-list__search">
-            <TextField
-              autofocus
-              label="Search"
-              value={search}
-              onChange={setSearch}
-              type="search"
-            />
-          </div>
-          {accountIdsFiltered.map(id => (
+          {isLoading && <div className="vm-tenant-input-list__loader"><RefreshIcon/><span>Loading...</span></div>}
+          {error && <div className="vm-tenant-input-list__search"><Alert variant="error">{error}</Alert></div>}
+          {showResults && accountIds.length > 5 && (
+            <div className="vm-tenant-input-list__search">
+              <TextField
+                autofocus
+                value={search}
+                onChange={setSearch}
+                type="search"
+                placeholder="Search tenant ID"
+              />
+            </div>
+          )}
+          {showResults && !accountIds.length && (
+            <div className="vm-tenant-input-list__empty">
+              {"No tenants found\nin the selected time range"}
+            </div>
+          )}
+          {showResults && accountIds.length > 0 && !accountIdsFiltered.length && (
+            <div className="vm-tenant-input-list__empty">
+              {"No matching tenants"}
+            </div>
+          )}
+          {showResults && accountIdsFiltered.map(id => (
             <div
               className={classNames({
                 "vm-list-item": true,
                 "vm-list-item_mobile": isMobile,
-                "vm-list-item_active": id === tenantIdState
+                "vm-list-item_active": id === tenantId
               })}
               key={id}
               onClick={createHandlerChange(id)}

@@ -116,8 +116,13 @@ func getOrValues(sre *syntax.Regexp) []string {
 		if len(sre.Sub) == 1 {
 			return prefixes
 		}
-		sre.Sub = sre.Sub[1:]
-		suffixes := getOrValues(sre)
+		// Do not modify sre in place: callers such as NewPromRegex() and
+		// NewRegex() keep using it after this call to derive fast paths.
+		sreTail := &syntax.Regexp{
+			Op:  syntax.OpConcat,
+			Sub: sre.Sub[1:],
+		}
+		suffixes := getOrValues(sreTail)
 		if len(suffixes) == 0 {
 			return nil
 		}
@@ -202,7 +207,11 @@ func simplifyRegex(expr string, keepAnchors bool) (string, string) {
 		// Cannot parse the regexp. Return it all as prefix.
 		return expr, ""
 	}
-	sre = simplifyRegexp(sre, keepAnchors, keepAnchors)
+	sre, ok := simplifyRegexp(sre, keepAnchors, keepAnchors)
+	if !ok {
+		// The regexp is valid but cannot be simplified. Return it all as suffix.
+		return "", expr
+	}
 	if sre == emptyRegexp {
 		return "", ""
 	}
@@ -213,12 +222,21 @@ func simplifyRegex(expr string, keepAnchors bool) (string, string) {
 	var prefix string
 	if sre.Op == syntax.OpConcat {
 		prefix, ok = getLiteral(sre.Sub[0])
+		if ok && hasPrevCharAssertion(sre.Sub[1:]) {
+			// The rest of the regexp contains ^, \b or \B, which depend on the char before them.
+			// Such a regexp cannot be matched against the string without the prefix.
+			prefix = ""
+			ok = false
+		}
 		if ok {
 			sre.Sub = sre.Sub[1:]
 			if len(sre.Sub) == 0 {
 				return prefix, ""
 			}
-			sre = simplifyRegexp(sre, true, keepAnchors)
+			sreNew, ok := simplifyRegexp(sre, true, keepAnchors)
+			if ok {
+				sre = sreNew
+			}
 		}
 	}
 	if _, err := syntax.Compile(sre); err != nil {
@@ -232,7 +250,21 @@ func simplifyRegex(expr string, keepAnchors bool) (string, string) {
 	return prefix, s
 }
 
-func simplifyRegexp(sre *syntax.Regexp, keepBeginOp, keepEndOp bool) *syntax.Regexp {
+// hasPrevCharAssertion returns true if subs contain assertions, which depend on the char before the current position.
+func hasPrevCharAssertion(subs []*syntax.Regexp) bool {
+	for _, sub := range subs {
+		switch sub.Op {
+		case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return true
+		}
+		if hasPrevCharAssertion(sub.Sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func simplifyRegexp(sre *syntax.Regexp, keepBeginOp, keepEndOp bool) (*syntax.Regexp, bool) {
 	s := sre.String()
 	for {
 		sre = simplifyRegexpExt(sre, keepBeginOp, keepEndOp)
@@ -244,10 +276,19 @@ func simplifyRegexp(sre *syntax.Regexp, keepBeginOp, keepEndOp bool) *syntax.Reg
 		}
 		sNew := sre.String()
 		if sNew == s {
-			return sre
+			return sre, true
 		}
-		sre = mustParseRegexp(sNew)
 		s = sNew
+
+		sreNew, err := parseRegexp(sNew)
+		if err != nil {
+			// Parsing errors can occur due to deep nesting limits or other validation parameters.
+			// This usually happens when the Simplify method returns an optimized regex that is technically valid
+			// but exceeds internal complexity thresholds.
+			// See https://github.com/VictoriaMetrics/VictoriaLogs/issues/1112
+			return nil, false
+		}
+		sre = sreNew
 	}
 }
 

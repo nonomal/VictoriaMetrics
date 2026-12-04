@@ -1,37 +1,44 @@
-import { FC, useMemo } from "preact/compat";
+import { useMemo } from "preact/compat";
 import Select from "../../Main/Select/Select";
-import { SearchIcon } from "../../Main/Icons";
+import { RefreshIcon, SearchIcon } from "../../Main/Icons";
 import TextField from "../../Main/TextField/TextField";
 import "./style.scss";
 import classNames from "classnames";
 import useDeviceDetect from "../../../hooks/useDeviceDetect";
+import Button from "../../Main/Button/Button";
+import { useTimeDispatch } from "../../../state/time/TimeStateContext";
 
 interface RulesHeaderProps {
   types: string[];
-  allTypes: string[];
+  allRuleTypes: string[];
   allStates: string[];
   states: string[];
   search: string;
-  onChangeTypes: (input: string) => void;
+  onChangeRuleType: (input: string) => void;
   onChangeStates: (input: string) => void;
   onChangeSearch: (input: string) => void;
 }
 
-const RulesHeader: FC<RulesHeaderProps> = ({
+const RulesHeader = ({
   types,
-  allTypes,
+  allRuleTypes,
   allStates,
   states,
   search,
-  onChangeTypes,
+  onChangeRuleType,
   onChangeStates,
   onChangeSearch,
-}) => {
+}: RulesHeaderProps) => {
   const noStateText = useMemo(
     () => (types.length ? "" : "No states. Please select rule states"),
     [types],
   );
   const { isMobile } = useDeviceDetect();
+  const dispatch = useTimeDispatch();
+
+  const handleRefresh = () => {
+    dispatch({ type: "RUN_QUERY" });
+  };
 
   return (
     <>
@@ -46,11 +53,10 @@ const RulesHeader: FC<RulesHeaderProps> = ({
         <div className="vm-explore-alerts-header__rule_type">
           <Select
             value={types}
-            list={allTypes}
-            label="Rules type"
+            list={allRuleTypes}
+            label="Rule type"
             placeholder="Please select rule type"
-            onChange={onChangeTypes}
-            autofocus={!!types.length && !isMobile}
+            onChange={onChangeRuleType}
             includeAll
             searchable
           />
@@ -72,10 +78,20 @@ const RulesHeader: FC<RulesHeaderProps> = ({
           <TextField
             label="Search"
             value={search}
-            placeholder="Filter by rule, name or labels"
+            placeholder="Filter by group or rule name"
             startIcon={<SearchIcon />}
             onChange={onChangeSearch}
           />
+          <div>
+            <Button
+              variant="text"
+              onClick={handleRefresh}
+              startIcon={<RefreshIcon />}
+              ariaLabel="Refresh"
+            >
+              Refresh
+            </Button>
+          </div>
         </div>
       </div>
     </>

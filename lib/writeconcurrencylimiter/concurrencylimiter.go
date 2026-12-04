@@ -10,24 +10,29 @@ import (
 	"time"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/flagutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/httpserver"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/timerpool"
 	"github.com/VictoriaMetrics/metrics"
 )
 
 var (
-	maxConcurrentInserts = flag.Int("maxConcurrentInserts", 2*cgroup.AvailableCPUs(), "The maximum number of concurrent insert requests. "+
-		"Set higher value when clients send data over slow networks. "+
-		"Default value depends on the number of available CPU cores. It should work fine in most cases since it minimizes resource usage. "+
-		"See also -insert.maxQueueDuration")
+	maxConcurrentInserts = flagutil.NewIntWithDynamicDefault("maxConcurrentInserts", 2*cgroup.AvailableCPUs(), "2x CPU cores",
+		"The maximum number of concurrent insert requests. "+
+			"Set higher value when clients send data over slow networks. "+
+			"Default value depends on the number of available CPU cores. It should work fine in most cases since it minimizes resource usage. "+
+			"See also -insert.maxQueueDuration")
 	maxQueueDuration = flag.Duration("insert.maxQueueDuration", time.Minute, "The maximum duration to wait in the queue when -maxConcurrentInserts "+
 		"concurrent insert requests are executed")
 )
 
-// Reader is a reader, which increases the concurrency after the first Read() call
+// Reader is a reader, which decreases the concurrency before every Read() call
+// and increases the concurrency after Read() call.
 //
-// The concurrency can be reduced by calling DecConcurrency().
-// Then the concurrency is increased after the next Read() call.
+// It effectively limits the number of concurrent goroutines,
+// which may process results returned by concurrently processed Reader structs.
+//
+// The Reader must be obtained via GetReader() call.
 type Reader struct {
 	r                    io.Reader
 	increasedConcurrency bool
@@ -36,63 +41,58 @@ type Reader struct {
 // GetReader returns the Reader for r.
 //
 // The PutReader() must be called when the returned Reader is no longer needed.
-func GetReader(r io.Reader) *Reader {
+func GetReader(r io.Reader) (*Reader, error) {
+	if err := IncConcurrency(); err != nil {
+		return nil, err
+	}
+
 	v := readerPool.Get()
 	if v == nil {
-		return &Reader{
-			r: r,
-		}
+		v = &Reader{}
 	}
 	rr := v.(*Reader)
 	rr.r = r
-	return rr
+	rr.increasedConcurrency = true
+
+	return rr, nil
 }
 
 // PutReader returns the r to the pool.
 //
-// It decreases the concurrency if r has increased concurrency.
+// It decreases the concurrency.
 func PutReader(r *Reader) {
-	r.DecConcurrency()
 	r.r = nil
+	if r.increasedConcurrency {
+		DecConcurrency()
+		r.increasedConcurrency = false
+	}
 	readerPool.Put(r)
 }
 
 var readerPool sync.Pool
 
 // Read implements io.Reader.
-//
-// It increases concurrency after the first call or after the next call after DecConcurrency() call.
 func (r *Reader) Read(p []byte) (int, error) {
-	n, err := r.r.Read(p)
-	if !r.increasedConcurrency {
-		if !incConcurrency() {
-			err = &httpserver.ErrorWithStatusCode{
-				Err: fmt.Errorf("cannot process insert request for %.3f seconds because %d concurrent insert requests are executed. "+
-					"Possible solutions: to reduce workload; to increase compute resources at the server; "+
-					"to increase -insert.maxQueueDuration; to increase -maxConcurrentInserts",
-					maxQueueDuration.Seconds(), *maxConcurrentInserts),
-				StatusCode: http.StatusServiceUnavailable,
-			}
-			return 0, err
-		}
-		r.increasedConcurrency = true
+	if r.increasedConcurrency {
+		DecConcurrency()
+		r.increasedConcurrency = false
 	}
+
+	n, err := r.r.Read(p)
+
+	if errC := IncConcurrency(); errC != nil {
+		return n, errC
+	}
+	r.increasedConcurrency = true
+
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		// See https://github.com/VictoriaMetrics/VictoriaMetrics/pull/8704
 		err = fmt.Errorf("%w: while reading the request body. This might be caused by a timeout on the client side. "+
 			"Possible solutions: to lower -insert.maxQueueDuration below the client’s timeout; to increase the client-side timeout; "+
-			"to scale up vmagent (e.g., adding more CPU resources); to increase -maxConcurrentInserts if CPU capacity allows", err)
+			"to increase compute resources at the server; to increase -maxConcurrentInserts", err)
 	}
 
 	return n, err
-}
-
-// DecConcurrency decreases the concurrency, so it could be increased again after the next Read() call.
-func (r *Reader) DecConcurrency() {
-	if r.increasedConcurrency {
-		decConcurrency()
-		r.increasedConcurrency = false
-	}
 }
 
 func initConcurrencyLimitCh() {
@@ -104,12 +104,15 @@ var (
 	concurrencyLimitChOnce sync.Once
 )
 
-func incConcurrency() bool {
+// IncConcurrency obtains a concurrency token from -maxConcurrentInserts.
+//
+// The obtained token must be returned back via DecConcurrency() call.
+func IncConcurrency() error {
 	concurrencyLimitChOnce.Do(initConcurrencyLimitCh)
 
 	select {
 	case concurrencyLimitCh <- struct{}{}:
-		return true
+		return nil
 	default:
 	}
 
@@ -118,14 +121,21 @@ func incConcurrency() bool {
 	defer timerpool.Put(t)
 	select {
 	case concurrencyLimitCh <- struct{}{}:
-		return true
+		return nil
 	case <-t.C:
 		concurrencyLimitTimeout.Inc()
-		return false
+		return &httpserver.ErrorWithStatusCode{
+			Err: fmt.Errorf("cannot process insert request for %.3f seconds because %d concurrent insert requests are executed. "+
+				"Possible solutions: to reduce workload; to increase compute resources at the server; "+
+				"to increase -insert.maxQueueDuration; to increase -maxConcurrentInserts",
+				maxQueueDuration.Seconds(), *maxConcurrentInserts),
+			StatusCode: http.StatusServiceUnavailable,
+		}
 	}
 }
 
-func decConcurrency() {
+// DecConcurrency returns the token obtained via IncConcurrency(), so other goroutines could obtain it.
+func DecConcurrency() {
 	<-concurrencyLimitCh
 }
 

@@ -3,6 +3,7 @@ package regexutil
 import (
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strings"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
@@ -112,18 +113,18 @@ func (pr *PromRegex) MatchString(s string) bool {
 	}
 	if pr.substrDotPlus != "" {
 		// Fast path - pr contains ".+someText.+"
-		n := strings.Index(s, pr.substrDotPlus)
-		return n > 0 && n+len(pr.substrDotPlus) < len(s)
+		if len(s) < len(pr.substrDotPlus)+2 {
+			return false
+		}
+		// s may contain multiple substrDotPlus,
+		// so skip first char.
+		n := strings.Index(s[1:], pr.substrDotPlus)
+		return n >= 0 && n+1+len(pr.substrDotPlus) < len(s)
 	}
 
 	if len(pr.orValues) > 0 {
 		// Fast path - pr contains only alternate strings such as 'foo|bar|baz'
-		for _, v := range pr.orValues {
-			if s == v {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(pr.orValues, s)
 	}
 
 	// Fall back to slow path by matching the original regexp.

@@ -1,13 +1,13 @@
 package vmselect
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
-	nethttputil "net/http/httputil"
-	"net/url"
 	"strings"
 	"time"
 
@@ -21,7 +21,6 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect/stats"
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo"
-	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/flagutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fs"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/httpserver"
@@ -30,45 +29,45 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promscrape"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/timerpool"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/vmalertproxy"
 )
 
 var (
 	deleteAuthKey                = flagutil.NewPassword("deleteAuthKey", "authKey for metrics' deletion via /api/v1/admin/tsdb/delete_series and /tags/delSeries. It could be passed via authKey query arg. It overrides -httpAuth.*")
 	metricNamesStatsResetAuthKey = flagutil.NewPassword("metricNamesStatsResetAuthKey", "authKey for resetting metric names usage cache via /api/v1/admin/status/metric_names_stats/reset. It overrides -httpAuth.*. "+
 		"See https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#track-ingested-metrics-usage")
-
-	maxConcurrentRequests = flag.Int("search.maxConcurrentRequests", getDefaultMaxConcurrentRequests(), "The maximum number of concurrent search requests. "+
-		"It shouldn't be high, since a single request can saturate all the CPU cores, while many concurrently executed requests may require high amounts of memory. "+
-		"See also -search.maxQueueDuration and -search.maxMemoryPerQuery")
-	maxQueueDuration = flag.Duration("search.maxQueueDuration", 10*time.Second, "The maximum time the request waits for execution when -search.maxConcurrentRequests "+
-		"limit is reached; see also -search.maxQueryDuration")
 	resetCacheAuthKey    = flagutil.NewPassword("search.resetCacheAuthKey", "Optional authKey for resetting rollup cache via /internal/resetRollupResultCache call. It could be passed via authKey query arg. It overrides -httpAuth.*")
 	logSlowQueryDuration = flag.Duration("search.logSlowQueryDuration", 5*time.Second, "Log queries with execution time exceeding this value. Zero disables slow query logging. "+
 		"See also -search.logQueryMemoryUsage")
-	vmalertProxyURL = flag.String("vmalert.proxyURL", "", "Optional URL for proxying requests to vmalert. For example, if -vmalert.proxyURL=http://vmalert:8880 , then alerting API requests such as /api/v1/rules from Grafana will be proxied to http://vmalert:8880/api/v1/rules")
+
+	vmalertProxyURL = flag.String("vmalert.proxyURL", "", "Optional URL for proxying requests to vmalert. For example, if -vmalert.proxyURL=http://vmalert:8880 , "+
+		"then alerting API requests such as /api/v1/rules from Grafana will be proxied to http://vmalert:8880/api/v1/rules . "+
+		"See https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#vmalert")
 )
 
 var slowQueries = metrics.NewCounter(`vm_slow_queries_total`)
 
-func getDefaultMaxConcurrentRequests() int {
-	// A single request can saturate all the CPU cores, so there is no sense
-	// in allowing higher number of concurrent requests - they will just contend
-	// for unavailable CPU time.
-	n := min(cgroup.AvailableCPUs()*2, 16)
-	return n
-}
-
 // Init initializes vmselect
-func Init() {
-	tmpDirPath := *vmstorage.DataPath + "/tmp"
+func Init(vmselectMaxConcurrentRequests int, vmselectMaxQueueDuration time.Duration) {
+	tmpDirPath := vmstorage.DataPath() + "/tmp"
 	fs.MustRemoveDirContents(tmpDirPath)
 	netstorage.InitTmpBlocksDir(tmpDirPath)
-	promql.InitRollupResultCache(*vmstorage.DataPath + "/cache/rollupResult")
-	prometheus.InitMaxUniqueTimeseries(*maxConcurrentRequests)
+	promql.InitRollupResultCache(vmstorage.DataPath() + "/cache/rollupResult")
 
-	concurrencyLimitCh = make(chan struct{}, *maxConcurrentRequests)
+	maxConcurrentRequests = vmselectMaxConcurrentRequests
+	maxQueueDuration = vmselectMaxQueueDuration
+	concurrencyLimitCh = make(chan struct{}, maxConcurrentRequests)
+
 	initVMUIConfig()
-	initVMAlertProxy()
+
+	vmalertproxy.Init(*vmalertProxyURL)
+
+}
+
+// InitSecretFlags manages the secret flags for this pkg and must be called by app-level initSecretFlags.
+// It should run before logger initialization and package Init() (if exists).
+func InitSecretFlags() {
+	flagutil.RegisterSecretFlag("vmalert.proxyURL")
 }
 
 // Stop stops vmselect
@@ -76,7 +75,11 @@ func Stop() {
 	promql.StopRollupResultCache()
 }
 
-var concurrencyLimitCh chan struct{}
+var (
+	maxConcurrentRequests int
+	maxQueueDuration      time.Duration
+	concurrencyLimitCh    chan struct{}
+)
 
 var (
 	concurrencyLimitReached = metrics.NewCounter(`vm_concurrent_select_limit_reached_total`)
@@ -87,9 +90,6 @@ var (
 	})
 	_ = metrics.NewGauge(`vm_concurrent_select_current`, func() float64 {
 		return float64(len(concurrencyLimitCh))
-	})
-	_ = metrics.NewGauge(`vm_search_max_unique_timeseries`, func() float64 {
-		return float64(prometheus.GetMaxUniqueTimeSeries())
 	})
 )
 
@@ -129,12 +129,12 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 	default:
 		// Sleep for a while until giving up. This should resolve short bursts in requests.
 		concurrencyLimitReached.Inc()
-		d := min(searchutil.GetMaxQueryDuration(r), *maxQueueDuration)
+		d := min(searchutil.GetMaxQueryDuration(r), maxQueueDuration)
 		t := timerpool.Get(d)
 		select {
 		case concurrencyLimitCh <- struct{}{}:
 			timerpool.Put(t)
-			qt.Printf("wait in queue because -search.maxConcurrentRequests=%d concurrent requests are executed", *maxConcurrentRequests)
+			qt.Printf("wait in queue because -search.maxConcurrentRequests=%d concurrent requests are executed", maxConcurrentRequests)
 			defer func() { <-concurrencyLimitCh }()
 		case <-r.Context().Done():
 			timerpool.Put(t)
@@ -150,7 +150,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 				Err: fmt.Errorf("couldn't start executing the request in %.3f seconds, since -search.maxConcurrentRequests=%d concurrent requests "+
 					"are executed. Possible solutions: to reduce query load; to add more compute resources to the server; "+
 					"to increase -search.maxQueueDuration=%s; to increase -search.maxQueryDuration; to increase -search.maxConcurrentRequests",
-					d.Seconds(), *maxConcurrentRequests, maxQueueDuration),
+					d.Seconds(), maxConcurrentRequests, maxQueueDuration),
 				StatusCode: http.StatusTooManyRequests,
 			}
 			w.Header().Add("Retry-After", "10")
@@ -177,6 +177,9 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		if !httpserver.CheckAuthFlag(w, r, resetCacheAuthKey) {
 			return true
 		}
+		if !httpserver.CheckCSRF(w, r) {
+			return true
+		}
 		promql.ResetRollupResultCache()
 		return true
 	}
@@ -187,7 +190,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 			labelName := s[:len(s)-len("/values")]
 			httpserver.EnableCORS(w, r)
 			if err := prometheus.LabelValuesHandler(qt, startTime, labelName, w, r); err != nil {
-				labelValuesErrors.Inc()
+				recordRequestError(r, err, labelValuesErrors)
 				httpserver.SendPrometheusError(w, r, err)
 				return true
 			}
@@ -198,8 +201,8 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		tagName := path[len("/tags/"):]
 		graphiteTagValuesRequests.Inc()
 		if err := graphite.TagValuesHandler(startTime, tagName, w, r); err != nil {
-			graphiteTagValuesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagValuesErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -210,7 +213,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		queryRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.QueryHandler(qt, startTime, w, r); err != nil {
-			queryErrors.Inc()
+			recordRequestError(r, err, queryErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -219,7 +222,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		queryRangeRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.QueryRangeHandler(qt, startTime, w, r); err != nil {
-			queryRangeErrors.Inc()
+			recordRequestError(r, err, queryRangeErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -228,7 +231,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		seriesRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.SeriesHandler(qt, startTime, w, r); err != nil {
-			seriesErrors.Inc()
+			recordRequestError(r, err, seriesErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -237,7 +240,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		seriesCountRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.SeriesCountHandler(startTime, w, r); err != nil {
-			seriesCountErrors.Inc()
+			recordRequestError(r, err, seriesCountErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -246,7 +249,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		labelsRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.LabelsHandler(qt, startTime, w, r); err != nil {
-			labelsErrors.Inc()
+			recordRequestError(r, err, labelsErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -255,40 +258,43 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		statusTSDBRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.TSDBStatusHandler(qt, startTime, w, r); err != nil {
-			statusTSDBErrors.Inc()
+			recordRequestError(r, err, statusTSDBErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
 		return true
 	case "/api/v1/export":
 		exportRequests.Inc()
+		httpserver.EnableCORS(w, r)
 		if err := prometheus.ExportHandler(startTime, w, r); err != nil {
-			exportErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, exportErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/api/v1/export/csv":
 		exportCSVRequests.Inc()
+		httpserver.EnableCORS(w, r)
 		if err := prometheus.ExportCSVHandler(startTime, w, r); err != nil {
-			exportCSVErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, exportCSVErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/api/v1/export/native":
 		exportNativeRequests.Inc()
+		httpserver.EnableCORS(w, r)
 		if err := prometheus.ExportNativeHandler(startTime, w, r); err != nil {
-			exportNativeErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, exportNativeErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/federate":
 		federateRequests.Inc()
 		if err := prometheus.FederateHandler(startTime, w, r); err != nil {
-			federateErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, federateErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -296,8 +302,8 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		graphiteMetricsFindRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := graphite.MetricsFindHandler(startTime, w, r); err != nil {
-			graphiteMetricsFindErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteMetricsFindErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -305,8 +311,8 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		graphiteMetricsExpandRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := graphite.MetricsExpandHandler(startTime, w, r); err != nil {
-			graphiteMetricsExpandErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteMetricsExpandErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -314,40 +320,44 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		graphiteMetricsIndexRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := graphite.MetricsIndexHandler(startTime, w, r); err != nil {
-			graphiteMetricsIndexErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteMetricsIndexErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/tags/tagSeries":
 		graphiteTagsTagSeriesRequests.Inc()
-		if err := graphite.TagsTagSeriesHandler(startTime, w, r); err != nil {
-			graphiteTagsTagSeriesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
-			return true
+		err := &httpserver.ErrorWithStatusCode{
+			Err: fmt.Errorf("graphite tag registration has been disabled and is planned to be removed in future. " +
+				"See: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10544"),
+			StatusCode: http.StatusNotImplemented,
 		}
+		graphiteTagsTagSeriesErrors.Inc()
+		httpserver.Errorf(w, r, "%s", err)
 		return true
 	case "/tags/tagMultiSeries":
 		graphiteTagsTagMultiSeriesRequests.Inc()
-		if err := graphite.TagsTagMultiSeriesHandler(startTime, w, r); err != nil {
-			graphiteTagsTagMultiSeriesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
-			return true
+		err := &httpserver.ErrorWithStatusCode{
+			Err: fmt.Errorf("graphite tag registration has been disabled and is planned to be removed in future. " +
+				"See: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10544"),
+			StatusCode: http.StatusNotImplemented,
 		}
+		graphiteTagsTagMultiSeriesErrors.Inc()
+		httpserver.Errorf(w, r, "%s", err)
 		return true
 	case "/tags":
 		graphiteTagsRequests.Inc()
 		if err := graphite.TagsHandler(startTime, w, r); err != nil {
-			graphiteTagsErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagsErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/tags/findSeries":
 		graphiteTagsFindSeriesRequests.Inc()
 		if err := graphite.TagsFindSeriesHandler(startTime, w, r); err != nil {
-			graphiteTagsFindSeriesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagsFindSeriesErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -355,8 +365,8 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		graphiteTagsAutoCompleteTagsRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := graphite.TagsAutoCompleteTagsHandler(startTime, w, r); err != nil {
-			graphiteTagsAutoCompleteTagsErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagsAutoCompleteTagsErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -364,8 +374,8 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		graphiteTagsAutoCompleteValuesRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := graphite.TagsAutoCompleteValuesHandler(startTime, w, r); err != nil {
-			graphiteTagsAutoCompleteValuesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagsAutoCompleteValuesErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -373,18 +383,21 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		if !httpserver.CheckAuthFlag(w, r, deleteAuthKey) {
 			return true
 		}
+		if !httpserver.CheckCSRF(w, r) {
+			return true
+		}
 		graphiteTagsDelSeriesRequests.Inc()
 		if err := graphite.TagsDelSeriesHandler(startTime, w, r); err != nil {
-			graphiteTagsDelSeriesErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteTagsDelSeriesErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
 	case "/render":
 		graphiteRenderRequests.Inc()
 		if err := graphite.RenderHandler(startTime, w, r); err != nil {
-			graphiteRenderErrors.Inc()
-			httpserver.Errorf(w, r, "error in %q: %s", r.URL.Path, err)
+			recordRequestError(r, err, graphiteRenderErrors)
+			httpserver.SendError(w, fmt.Errorf("error in %q: %w", r.URL.Path, err))
 			return true
 		}
 		return true
@@ -392,10 +405,13 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		if !httpserver.CheckAuthFlag(w, r, deleteAuthKey) {
 			return true
 		}
+		if !httpserver.CheckCSRF(w, r) {
+			return true
+		}
 		deleteRequests.Inc()
 		if err := prometheus.DeleteHandler(startTime, r); err != nil {
-			deleteErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, deleteErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -403,9 +419,9 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 	case "/api/v1/status/metric_names_stats":
 		metricNamesStatsRequests.Inc()
 		httpserver.EnableCORS(w, r)
-		if err := stats.MetricNamesStatsHandler(qt, w, r); err != nil {
-			metricNamesStatsErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+		if err := stats.MetricNamesStatsHandler(startTime, qt, w, r); err != nil {
+			recordRequestError(r, err, metricNamesStatsErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -414,9 +430,12 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		if !httpserver.CheckAuthFlag(w, r, metricNamesStatsResetAuthKey) {
 			return true
 		}
-		if err := stats.ResetMetricNamesStatsHandler(qt); err != nil {
-			metricNamesStatsResetErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+		if !httpserver.CheckCSRF(w, r) {
+			return true
+		}
+		if err := stats.ResetMetricNamesStatsHandler(startTime, qt, r); err != nil {
+			recordRequestError(r, err, metricNamesStatsResetErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -425,7 +444,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 		// Return dumb placeholder for https://prometheus.io/docs/prometheus/latest/querying/api/#querying-metric-metadata
 		metadataRequests.Inc()
 		if err := prometheus.MetadataHandler(qt, startTime, w, r); err != nil {
-			metadataErrors.Inc()
+			recordRequestError(r, err, metadataErrors)
 			httpserver.SendPrometheusError(w, r, err)
 			return true
 		}
@@ -434,6 +453,15 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
 	default:
 		return false
 	}
+}
+
+func recordRequestError(r *http.Request, err error, counter *metrics.Counter) {
+	// Cancellations are neither counted nor logged.
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	counter.Inc()
+	httpserver.LogHTTPError(r, err.Error())
 }
 
 func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path string) bool {
@@ -490,16 +518,16 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 		if funcName == "" {
 			graphiteFunctionsRequests.Inc()
 			if err := graphite.FunctionsHandler(w, r); err != nil {
-				graphiteFunctionsErrors.Inc()
-				httpserver.Errorf(w, r, "%s", err)
+				recordRequestError(r, err, graphiteFunctionsErrors)
+				httpserver.SendError(w, err)
 				return true
 			}
 			return true
 		}
 		graphiteFunctionDetailsRequests.Inc()
 		if err := graphite.FunctionDetailsHandler(funcName, w, r); err != nil {
-			graphiteFunctionDetailsErrors.Inc()
-			httpserver.Errorf(w, r, "%s", err)
+			recordRequestError(r, err, graphiteFunctionDetailsErrors)
+			httpserver.SendError(w, err)
 			return true
 		}
 		return true
@@ -517,10 +545,11 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 		if len(*vmalertProxyURL) == 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, "%s", `{"status":"error","msg":"for accessing vmalert flag '-vmalert.proxyURL' must be configured"}`)
+			fmt.Fprintf(w, "%s", `{"status":"error","msg":"the '-vmalert.proxyURL' command-line must be configured; `+
+				`see https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#vmalert"}`)
 			return true
 		}
-		proxyVMAlertRequests(w, r, path)
+		vmalertproxy.HandleRequest(w, r, path)
 		return true
 	}
 
@@ -534,14 +563,14 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 		topQueriesRequests.Inc()
 		httpserver.EnableCORS(w, r)
 		if err := prometheus.QueryStatsHandler(w, r); err != nil {
-			topQueriesErrors.Inc()
+			recordRequestError(r, err, topQueriesErrors)
 			httpserver.SendPrometheusError(w, r, fmt.Errorf("cannot query status endpoint: %w", err))
 			return true
 		}
 		return true
 	case "/metric-relabel-debug":
 		promscrapeMetricRelabelDebugRequests.Inc()
-		promscrape.WriteMetricRelabelDebug(w, r)
+		promscrape.WriteMetricRelabelDebug(w, r, "", nil)
 		return true
 	case "/target-relabel-debug":
 		promscrapeTargetRelabelDebugRequests.Inc()
@@ -558,7 +587,7 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 	case "/api/v1/rules", "/rules":
 		rulesRequests.Inc()
 		if len(*vmalertProxyURL) > 0 {
-			proxyVMAlertRequests(w, r, path)
+			vmalertproxy.HandleRequest(w, r, path)
 			return true
 		}
 		// Return dumb placeholder for https://prometheus.io/docs/prometheus/latest/querying/api/#rules
@@ -568,7 +597,7 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 	case "/api/v1/alerts", "/alerts":
 		alertsRequests.Inc()
 		if len(*vmalertProxyURL) > 0 {
-			proxyVMAlertRequests(w, r, path)
+			vmalertproxy.HandleRequest(w, r, path)
 			return true
 		}
 		// Return dumb placeholder for https://prometheus.io/docs/prometheus/latest/querying/api/#alerts
@@ -578,7 +607,7 @@ func handleStaticAndSimpleRequests(w http.ResponseWriter, r *http.Request, path 
 	case "/api/v1/notifiers", "/notifiers":
 		notifiersRequests.Inc()
 		if len(*vmalertProxyURL) > 0 {
-			proxyVMAlertRequests(w, r, path)
+			vmalertproxy.HandleRequest(w, r, path)
 			return true
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -725,28 +754,7 @@ var (
 	metricNamesStatsResetErrors   = metrics.NewCounter(`vm_http_request_errors_total{path="/api/v1/admin/status/metric_names_stats/reset"}`)
 )
 
-func proxyVMAlertRequests(w http.ResponseWriter, r *http.Request, path string) {
-	defer func() {
-		err := recover()
-		if err == nil || err == http.ErrAbortHandler {
-			// Suppress http.ErrAbortHandler panic.
-			// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/1353
-			return
-		}
-		// Forward other panics to the caller.
-		panic(err)
-	}()
-	req := r.Clone(r.Context())
-	req.URL.Path = strings.TrimPrefix(path, "prometheus")
-	req.Host = vmalertProxyHost
-	vmalertProxy.ServeHTTP(w, req)
-}
-
-var (
-	vmalertProxyHost string
-	vmalertProxy     *nethttputil.ReverseProxy
-	vmuiConfig       string
-)
+var vmuiConfig string
 
 func initVMUIConfig() {
 	var cfg struct {
@@ -777,17 +785,4 @@ func initVMUIConfig() {
 		logger.Fatalf("cannot create vmui config: %s", err)
 	}
 	vmuiConfig = string(data)
-}
-
-// initVMAlertProxy must be called after flag.Parse(), since it uses command-line flags.
-func initVMAlertProxy() {
-	if len(*vmalertProxyURL) == 0 {
-		return
-	}
-	proxyURL, err := url.Parse(*vmalertProxyURL)
-	if err != nil {
-		logger.Fatalf("cannot parse -vmalert.proxyURL=%q: %s", *vmalertProxyURL, err)
-	}
-	vmalertProxyHost = proxyURL.Host
-	vmalertProxy = nethttputil.NewSingleHostReverseProxy(proxyURL)
 }

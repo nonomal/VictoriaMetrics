@@ -1,5 +1,6 @@
 ---
 title: VictoriaMetrics
+description: "Migrate data between VM installations via native binary protocol."
 weight: 9
 menu:
   docs:
@@ -8,9 +9,9 @@ menu:
     weight: 9
 ---
 
-The simplest way to migrate data between VictoriaMetrics installations is [to copy data between instances](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#data-migration).
-But when simple copy isn't possible (migration between single-node and cluster, or re-sharding) or when data need to be
-modified - use `vmctl vm-native` to migrate data.
+The simplest way to migrate data between VictoriaMetrics installations is [to copy data between instances](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#data-migration) or [to run single-node and cluster together](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#from-single-node-to-cluster).
+But when simple copy isn't possible (migration between single-node and cluster, or re-sharding) or when data needs to be
+modified, use `vmctl vm-native` to migrate data.
 
 See `./vmctl vm-native --help` for details and full list of flags.
 
@@ -29,6 +30,7 @@ Migration in `vm-native` mode takes two steps:
     --vm-native-src-addr=http://127.0.0.1:8481/select/0/prometheus \ # migrate from
     --vm-native-dst-addr=http://localhost:8428 \                     # migrate to
     --vm-native-filter-time-start='2022-11-20T00:00:00Z' \           # starting from
+    --vm-native-filter-time-end='2023-03-01T00:00:00Z' \             # ending at
     --vm-native-filter-match='{__name__!~"vm_.*"}'                   # match only metrics without `vm_` prefix
 VictoriaMetrics Native import mode
 
@@ -36,6 +38,7 @@ VictoriaMetrics Native import mode
                     to "http://localhost:8428/api/v1/import/native" with filter 
         filter: match[]={__name__!~"vm_.*"}
         start: 2022-11-20T00:00:00Z
+        end: 2023-03-01T00:00:00Z
 2023/03/02 09:22:02 Exploring metrics...
 Found 9 metrics to import. Continue? [Y/n] 
 2023/03/02 09:22:04 Requests to make: 9
@@ -61,7 +64,7 @@ For example, when migrating 1 year of data with `--vm-native-step-interval=month
 requests from the beginning of the interval to its end. 
 
 > To reverse the order set `--vm-native-filter-time-reverse` and migration will start from the newest to the
-oldest data. `--vm-native-filter-time-start` is required to be set when using `--vm-native-step-interval`.
+oldest data. Both `--vm-native-filter-time-start` and `--vm-native-filter-time-end` are required.
 
 It is recommended using default `month` step when migrating the data over the long time intervals. If you hit query
 limits on `--vm-native-src-addr` and can't or don't want to change them, try lowering the step interval to `week`, `day` or `hour`.
@@ -72,6 +75,7 @@ Usage example:
     --vm-native-src-addr=http://127.0.0.1:8481/select/0/prometheus \ 
     --vm-native-dst-addr=http://localhost:8428 \
     --vm-native-filter-time-start='2022-11-20T00:00:00Z' \
+    --vm-native-filter-time-end='2023-03-01T00:00:00Z' \
     --vm-native-step-interval=month \
     --vm-native-filter-match='{__name__!~"vm_.*"}'    
 VictoriaMetrics Native import mode
@@ -79,6 +83,7 @@ VictoriaMetrics Native import mode
 2023/03/02 09:18:05 Initing import process from "http://127.0.0.1:8481/select/0/prometheus/api/v1/export/native" to "http://localhost:8428/api/v1/import/native" with filter 
         filter: match[]={__name__!~"vm_.*"}
         start: 2022-11-20T00:00:00Z
+        end: 2023-03-01T00:00:00Z
 2023/03/02 09:18:05 Exploring metrics...
 Found 9 metrics to import. Continue? [Y/n] 
 2023/03/02 09:18:07 Selected time range will be split into 5 ranges according to "month" step. Requests to make: 45.
@@ -97,6 +102,7 @@ and `--vm-native-dst-addr` value to http://vminsert:8480/:
   --vm-native-dst-addr=http://127.0.0.1:8480/ \
   --vm-native-filter-match='{__name__="vm_app_uptime_seconds"}' \
   --vm-native-filter-time-start='2023-02-01T00:00:00Z' \
+  --vm-native-filter-time-end='2023-03-01T00:00:00Z' \
   --vm-native-step-interval=day \  
   --vm-intercluster
   
@@ -130,6 +136,42 @@ Requests to make for tenant 1:0: 28 / 28 [████████████�
   requests retries: 0;
 2023/02/28 10:42:49 Total time: 1m7.147971417s
 ```
+
+## Resuming migration
+
+vmctl tracks finished requests in a state file, so an interrupted migration can be resumed {{% available_from "v1.157.0" %}}.
+Run the same command again with flags unchanged, and **vmctl will continue migration skipping the already finished requests**.
+
+> Note: resuming migration doesn't guarantee exactly-once delivery: it is recommended to configure `-dedup.minScrapeInterval=1ms` on destination side.
+
+The migration state is stored in a file `vmctl-vm-native-<key>.state` in the directory set via `--state-dir` (uses the current directory if `--state-dir` isn't set).
+The directory is created if it doesn't exist. The `<key>` is generated based on the source and destination addresses, filters, time range, step interval,
+`--vm-intercluster`, extra labels and headers. All these params are stored on the first line of the state file. 
+A run with any of these params changed starts a new migration with a new state file. For example, a changed
+`AccountID` or `ProjectID` header in `--vm-native-src-headers` or `--vm-native-dst-headers` will generate a new `<key>`
+and vmctl starts a new migration. 
+
+> Note: migration can't be resumed with `--vm-native-disable-per-metric-migration`, since vmctl doesn't split the migration into retryable per-metric requests in this mode.
+
+If no params were changed and previous state file exists, then vmctl will skip the already finished requests
+and print the following message:
+```sh
+Resuming migration: <int> requests done; state is stored at <path>
+```
+
+> Note: If you're using some advanced routing to destination or source using basic auth or other params, then state file
+> might not be aware of such params and it won't start a new migration if these params were changed.
+
+The state file is human-readable. Its first line contains the migration params in JSON.
+Headers are stored as hashes, since they may contain sensitive data.
+Every next line is a finished request: `<tenant> <start ms> <end ms> <metric name>`. 
+If you migrate data from a single-node VictoriaMetrics installation or without `--vm-intercluster` flag, then the tenant is `-`.
+
+When all the requests are finished, vmctl keeps the state file, and repeated runs have nothing to migrate.
+Remove the state file to start the migration over.
+
+If you manually changed the header in the state file or if it was corrupted, then migration could fail with `unexpected header in state file` error.
+In this case, remove the state file and try again.
 
 ## Configuration
 
@@ -189,42 +231,5 @@ error `use of closed network connection` when running a heavy export requests.
 See general [vmctl migration tips](https://docs.victoriametrics.com/victoriametrics/vmctl/#migration-tips).
 
 See `./vmctl vm-native --help` for details and full list of flags:
-```shellhelp
-   --vm-native-filter-match value  Time series selector to match series for export. For example, select {instance!="localhost"} will match all series with "instance" label different to "localhost".
-   --vm-native-filter-time-start value  The time filter may contain different timestamp formats. See more details here https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#timestamp-formats
-   --vm-native-filter-time-end value    The time filter may contain different timestamp formats. See more details here https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#timestamp-formats
-   --vm-native-step-interval value      The time interval to split the migration into steps. For example, to migrate 1y of data with '--vm-native-step-interval=month' vmctl will execute it in 12 separate requests from the beginning of the time range to its end. To reverse the order use '--vm-native-filter-time-reverse'. Requires setting '--vm-native-filter-time-start'. Valid values are 'month','week','day','hour','minute'. (default: "month")
-   --vm-native-filter-time-reverse      Whether to reverse the order of time intervals split by '--vm-native-step-interval' cmd-line flag. When set, the migration will start from the newest to the oldest data. (default: false)
-   --vm-native-disable-http-keep-alive  Disable HTTP persistent connections for requests made to VictoriaMetrics components during export (default: false)
-   --vm-native-src-addr value           VictoriaMetrics address to perform export from. 
-   --vm-native-src-user value      VictoriaMetrics username for basic auth [$VM_NATIVE_SRC_USERNAME]
-   --vm-native-src-password value  VictoriaMetrics password for basic auth [$VM_NATIVE_SRC_PASSWORD]
-   --vm-native-src-headers value   Optional HTTP headers to send with each request to the corresponding source address. 
-2025/06/24 11:50:41 Total time: 1.551792ms
-      For example, --vm-native-src-headers='My-Auth:foobar' would send 'My-Auth: foobar' HTTP header with every request to the corresponding source address. 
-      Multiple headers must be delimited by '^^': --vm-native-src-headers='header1:value1^^header2:value2'
-   --vm-native-src-bearer-token --vm-native-src-addr          Optional bearer auth token to use for the corresponding --vm-native-src-addr
-   --vm-native-src-cert-file --vm-native-src-addr             Optional path to client-side TLS certificate file to use when connecting to --vm-native-src-addr
-   --vm-native-src-key-file --vm-native-src-addr              Optional path to client-side TLS key to use when connecting to --vm-native-src-addr
-   --vm-native-src-ca-file --vm-native-src-addr               Optional path to TLS CA file to use for verifying connections to --vm-native-src-addr. By default, system CA is used
-   --vm-native-src-server-name --vm-native-src-addr           Optional TLS server name to use for connections to --vm-native-src-addr. By default, the server name from `--vm-native-src-addr` is used
-   --vm-native-src-insecure-skip-verify --vm-native-src-addr  Whether to skip TLS certificate verification when connecting to --vm-native-src-addr (default: false)
-   --vm-native-dst-addr value                                 VictoriaMetrics address to perform import to. 
-   --vm-native-dst-user value      VictoriaMetrics username for basic auth [$VM_NATIVE_DST_USERNAME]
-   --vm-native-dst-password value  VictoriaMetrics password for basic auth [$VM_NATIVE_DST_PASSWORD]
-   --vm-native-dst-headers value   Optional HTTP headers to send with each request to the corresponding destination address. 
-      For example, --vm-native-dst-headers='My-Auth:foobar' would send 'My-Auth: foobar' HTTP header with every request to the corresponding destination address. 
-      Multiple headers must be delimited by '^^': --vm-native-dst-headers='header1:value1^^header2:value2'
-   --vm-native-dst-bearer-token --vm-native-dst-addr          Optional bearer auth token to use for the corresponding --vm-native-dst-addr
-   --vm-native-dst-cert-file --vm-native-dst-addr             Optional path to client-side TLS certificate file to use when connecting to --vm-native-dst-addr
-   --vm-native-dst-key-file --vm-native-dst-addr              Optional path to client-side TLS key to use when connecting to --vm-native-dst-addr
-   --vm-native-dst-ca-file --vm-native-dst-addr               Optional path to TLS CA file to use for verifying connections to --vm-native-dst-addr. By default, system CA is used
-   --vm-native-dst-server-name --vm-native-dst-addr           Optional TLS server name to use for connections to --vm-native-dst-addr. By default, the server name from `--vm-native-dst-addr` is used
-   --vm-native-dst-insecure-skip-verify --vm-native-dst-addr  Whether to skip TLS certificate verification when connecting to --vm-native-dst-addr (default: false)
-       In this mode --vm-native-src-addr flag format is: 'http://vmselect:8481/'. --vm-native-dst-addr flag format is: http://vminsert:8480/. 
-   --vm-native-disable-per-metric-migration  Defines whether to disable per-metric migration and migrate all data via one connection. In this mode, vmctl makes less export/import requests, but can't provide a progress bar or retry failed requests. (default: false)
-   --vm-native-disable-binary-protocol       Whether to use https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#how-to-export-data-in-json-line-format instead of https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#how-to-export-data-in-native-format API.Binary export/import API protocol implies less network and resource usage, as it transfers compressed binary data blocks.Non-binary export/import API is less efficient, but supports deduplication if it is configured on vm-native-src-addr side. (default: false)
-   --vm-native-backoff-retries value         How many export/import retries to perform before giving up. (default: 10)
-   --vm-native-backoff-factor value          Factor to multiply the base duration after each failed export/import retry. Must be greater than 1.0 (default: 1.8)
-   --vm-native-backoff-min-duration value    Minimum duration to wait before the first export/import retry. Each subsequent export/import retry will be multiplied by the '--vm-native-backoff-factor'. (default: 2s)
-```
+
+{{% content "vmctl_vm-native_flags.md" %}}

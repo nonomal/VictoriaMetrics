@@ -27,6 +27,8 @@ type manager struct {
 
 	groupsMu sync.RWMutex
 	groups   map[uint64]*rule.Group
+	// closed is set by close under groupsMu, so update cannot start new groups after close begins waiting for them.
+	closed bool
 }
 
 // groupAPI generates apiGroup object from group by its ID(hash)
@@ -89,16 +91,24 @@ func (m *manager) start(ctx context.Context, groupsCfg []config.Group) error {
 }
 
 func (m *manager) close() {
+	// prevent concurrent config reload from starting new groups,
+	// since they could push to the remote write client after it is closed.
+	m.groupsMu.Lock()
+	m.closed = true
+	m.groupsMu.Unlock()
+
+	// wait for groups to stop before closing the remote write client,
+	// since groups may still push the results of the last evaluation.
+	m.wg.Wait()
 	if m.rw != nil {
 		err := m.rw.Close()
 		if err != nil {
 			logger.Fatalf("cannot stop the remotewrite: %s", err)
 		}
 	}
-	m.wg.Wait()
 }
 
-func (m *manager) startGroup(ctx context.Context, g *rule.Group, restore bool) error {
+func (m *manager) startGroup(ctx context.Context, g *rule.Group, restore bool) {
 	id := g.GetID()
 	g.Init()
 	m.wg.Go(func() {
@@ -110,7 +120,6 @@ func (m *manager) startGroup(ctx context.Context, g *rule.Group, restore bool) e
 	})
 
 	m.groups[id] = g
-	return nil
 }
 
 func (m *manager) update(ctx context.Context, groupsCfg []config.Group, restore bool) error {
@@ -119,7 +128,7 @@ func (m *manager) update(ctx context.Context, groupsCfg []config.Group, restore 
 	for _, cfg := range groupsCfg {
 		for _, r := range cfg.Rules {
 			if rrPresent && arPresent {
-				continue
+				break
 			}
 			if r.Record != "" {
 				rrPresent = true
@@ -146,6 +155,10 @@ func (m *manager) update(ctx context.Context, groupsCfg []config.Group, restore 
 	var toUpdate []updateItem
 
 	m.groupsMu.Lock()
+	if m.closed {
+		m.groupsMu.Unlock()
+		return fmt.Errorf("cannot update groups: manager is closed")
+	}
 	for _, og := range m.groups {
 		ng, ok := groupsRegistry[og.GetID()]
 		if !ok {
@@ -162,10 +175,7 @@ func (m *manager) update(ctx context.Context, groupsCfg []config.Group, restore 
 		}
 	}
 	for _, ng := range groupsRegistry {
-		if err := m.startGroup(ctx, ng, restore); err != nil {
-			m.groupsMu.Unlock()
-			return err
-		}
+		m.startGroup(ctx, ng, restore)
 	}
 	m.groupsMu.Unlock()
 

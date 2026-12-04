@@ -22,7 +22,6 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/httputil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
-	"github.com/VictoriaMetrics/VictoriaMetrics/lib/netutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promauth"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/timerpool"
@@ -269,11 +268,9 @@ func getHTTPClient(ac *promauth.Config, proxyURL *url.URL) *http.Client {
 	if !*useHTTP2Client {
 		// Proxy is not supported for http2 client.
 		// See https://github.com/golang/go/issues/26479
-		var proxy func(*http.Request) (*url.URL, error)
 		if proxyURL != nil {
-			proxy = http.ProxyURL(proxyURL)
+			tr.Proxy = http.ProxyURL(proxyURL)
 		}
-		tr.Proxy = proxy
 	}
 	c := &http.Client{
 		Transport: ac.NewRoundTripper(tr),
@@ -286,7 +283,6 @@ func getHTTPClient(ac *promauth.Config, proxyURL *url.URL) *http.Client {
 
 func newHTTPTransport(enableHTTP2 bool) *http.Transport {
 	tr := httputil.NewTransport(enableHTTP2, "vm_promscrape_discovery_kubernetes")
-	tr.DialContext = netutil.Dialer.DialContext
 	tr.TLSHandshakeTimeout = 10 * time.Second
 	tr.IdleConnTimeout = *apiServerTimeout
 	tr.MaxIdleConnsPerHost = 100
@@ -398,7 +394,7 @@ type swosByKeyWithLock struct {
 	swosByKey map[string][]any
 }
 
-func (gw *groupWatcher) getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey map[string]object, awsMap map[*apiWatcher]struct{}) map[*apiWatcher]*swosByKeyWithLock {
+func (gw *groupWatcher) getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey map[string]object, awsMap map[*apiWatcher]struct{}, skipEmptySwos bool) map[*apiWatcher]*swosByKeyWithLock {
 	if len(awsMap) == 0 {
 		return nil
 	}
@@ -415,19 +411,25 @@ func (gw *groupWatcher) getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey map[
 	limiterCh := make(chan struct{}, cgroup.AvailableCPUs())
 	for key, o := range objectsByKey {
 		labelss := o.getTargetLabels(gw)
-		wg.Add(1)
 		limiterCh <- struct{}{}
-		go func(key string, labelss []*promutil.Labels) {
+
+		wg.Go(func() {
 			for aw, e := range swosByAPIWatcher {
 				swos := getScrapeWorkObjectsForLabels(aw.swcFunc, labelss)
+				if len(swos) == 0 && skipEmptySwos {
+					// skip empty swos allows reduce memory usage by map below,
+					// recreateScrapeWorksLocked only needs non-empty swos.
+					// See https://github.com/VictoriaMetrics/VictoriaMetrics/pull/11751.
+					continue
+				}
 				e.mu.Lock()
 				e.swosByKey[key] = swos
 				e.mu.Unlock()
 			}
 			putLabelssToPool(labelss)
-			wg.Done()
+
 			<-limiterCh
-		}(key, labelss)
+		})
 	}
 	wg.Wait()
 	return swosByAPIWatcher
@@ -636,10 +638,7 @@ func (uw *urlWatcher) recreateScrapeWorks() {
 		if uw.needRecreateScrapeWorks {
 			uw.needRecreateScrapeWorks = false
 			uw.recreateScrapeWorksLocked(uw.objectsByKey, uw.aws)
-			sleepTime = time.Since(startTime)
-			if sleepTime < minSleepTime {
-				sleepTime = minSleepTime
-			}
+			sleepTime = max(time.Since(startTime), minSleepTime)
 		}
 		gw.mu.Unlock()
 	}
@@ -669,20 +668,15 @@ func (uw *urlWatcher) registerPendingAPIWatchersLocked() {
 }
 
 func (uw *urlWatcher) recreateScrapeWorksLocked(objectsByKey map[string]object, awsMap map[*apiWatcher]struct{}) {
-	es := uw.gw.getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey, awsMap)
+	es := uw.gw.getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey, awsMap, true)
 	for aw, e := range es {
-		swosByKey := e.swosByKey
-		for key, swos := range swosByKey {
-			if len(swos) == 0 {
-				delete(swosByKey, key)
-			}
-		}
-		aw.replaceScrapeWorks(uw, swosByKey)
+		aw.replaceScrapeWorks(uw, e.swosByKey)
 	}
 }
 
 func (uw *urlWatcher) updateScrapeWorksLocked(objectsByKey map[string]object, awsMap map[*apiWatcher]struct{}) {
-	es := uw.gw.getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey, awsMap)
+	// Empty results must reach updateScrapeWorks as deletion signals for changed objects.
+	es := uw.gw.getScrapeWorkObjectsByAPIWatcherLocked(objectsByKey, awsMap, false)
 	for aw, e := range es {
 		aw.updateScrapeWorks(uw, e.swosByKey)
 	}
@@ -793,23 +787,7 @@ func (uw *urlWatcher) reloadObjects() string {
 func (uw *urlWatcher) watchForUpdates() {
 	gw := uw.gw
 	stopCh := gw.ctx.Done()
-	minBackoffDelay := timeutil.AddJitterToDuration(time.Second)
-	maxBackoffDelay := timeutil.AddJitterToDuration(time.Second * 30)
-	backoffDelay := minBackoffDelay
-	backoffSleep := func() {
-		t := timerpool.Get(backoffDelay)
-		select {
-		case <-stopCh:
-			timerpool.Put(t)
-			return
-		case <-t.C:
-			timerpool.Put(t)
-		}
-		backoffDelay *= 2
-		if backoffDelay > maxBackoffDelay {
-			backoffDelay = maxBackoffDelay
-		}
-	}
+	bt := timeutil.NewBackoffTimer(time.Second, time.Second*30)
 	apiURL := uw.apiURL
 	delimiter := getQueryArgsDelimiter(apiURL)
 	timeoutSeconds := time.Duration(0.9 * float64(gw.client.Timeout)).Seconds()
@@ -825,7 +803,7 @@ func (uw *urlWatcher) watchForUpdates() {
 
 		resourceVersion := uw.reloadObjects()
 		if resourceVersion == "" {
-			backoffSleep()
+			bt.Wait(stopCh)
 			continue
 		}
 		requestURL := apiURL + "&resourceVersion=" + url.QueryEscape(resourceVersion)
@@ -833,25 +811,25 @@ func (uw *urlWatcher) watchForUpdates() {
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				logger.Errorf("cannot perform request to %q: %s", requestURL, err)
-				backoffSleep()
+				bt.Wait(stopCh)
 			}
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			if resp.StatusCode == 410 {
 				// There is no need for sleep on 410 error. See https://kubernetes.io/docs/reference/using-api/api-concepts/#410-gone-responses
-				backoffDelay = minBackoffDelay
+				bt.Reset()
 				uw.staleResourceVersions.Inc()
 				uw.resourceVersion = ""
 			} else {
 				body, _ := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
 				logger.Errorf("unexpected status code for request to %q: %d; want %d; response: %q", requestURL, resp.StatusCode, http.StatusOK, body)
-				backoffSleep()
+				bt.Wait(stopCh)
 			}
 			continue
 		}
-		backoffDelay = minBackoffDelay
+		bt.Reset()
 		err = uw.readObjectUpdateStream(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
@@ -859,7 +837,7 @@ func (uw *urlWatcher) watchForUpdates() {
 				logger.Errorf("error when reading WatchEvent stream from %q: %s", requestURL, err)
 				uw.resourceVersion = ""
 			}
-			backoffSleep()
+			bt.Wait(stopCh)
 			continue
 		}
 	}

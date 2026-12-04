@@ -26,33 +26,20 @@ func TestClusterSearchWithDisabledPerDayIndex(t *testing.T) {
 	defer tc.Stop()
 
 	testSearchWithDisabledPerDayIndex(tc, func(name string, disablePerDayIndex bool) apptest.PrometheusWriteQuerier {
-		// Using static ports for vmstorage because random ports may cause
-		// changes in how data is sharded.
-		vmstorage1 := tc.MustStartVmstorage("vmstorage1-"+name, []string{
-			"-storageDataPath=" + tc.Dir() + "/vmstorage1",
+		vmstorage := tc.MustStartVmstorage("vmstorage-"+name, []string{
+			"-storageDataPath=" + tc.Dir() + "/vmstorage",
 			"-retentionPeriod=100y",
-			"-httpListenAddr=127.0.0.1:61001",
-			"-vminsertAddr=127.0.0.1:61002",
-			"-vmselectAddr=127.0.0.1:61003",
-			fmt.Sprintf("-disablePerDayIndex=%t", disablePerDayIndex),
-		})
-		vmstorage2 := tc.MustStartVmstorage("vmstorage2-"+name, []string{
-			"-storageDataPath=" + tc.Dir() + "/vmstorage2",
-			"-retentionPeriod=100y",
-			"-httpListenAddr=127.0.0.1:62001",
-			"-vminsertAddr=127.0.0.1:62002",
-			"-vmselectAddr=127.0.0.1:62003",
 			fmt.Sprintf("-disablePerDayIndex=%t", disablePerDayIndex),
 		})
 		vminsert := tc.MustStartVminsert("vminsert-"+name, []string{
-			"-storageNode=" + vmstorage1.VminsertAddr() + "," + vmstorage2.VminsertAddr(),
+			"-storageNode=" + vmstorage.VminsertAddr(),
 		})
 		vmselect := tc.MustStartVmselect("vmselect"+name, []string{
-			"-storageNode=" + vmstorage1.VmselectAddr() + "," + vmstorage2.VmselectAddr(),
+			"-storageNode=" + vmstorage.VmselectAddr(),
 			"-search.maxStalenessInterval=1m",
 		})
 		return &apptest.Vmcluster{
-			Vmstorages: []*apptest.Vmstorage{vmstorage1, vmstorage2},
+			Vmstorages: []*apptest.Vmstorage{vmstorage},
 			Vminsert:   vminsert,
 			Vmselect:   vmselect,
 		}
@@ -61,15 +48,13 @@ func TestClusterSearchWithDisabledPerDayIndex(t *testing.T) {
 
 type startSUTFunc func(name string, disablePerDayIndex bool) apptest.PrometheusWriteQuerier
 
-// testDisablePerDayIndex_Search shows what search results to expect when data
-// is first inserted with per-day index enabled and then with per-day index
-// disabled.
-//
-// The data inserted with enabled per-day index must be searchable with disabled
-// per-day index.
-//
-// The data inserted with disabled per-day index is not searchable with per-day
-// index enabled unless the search time range is > 40 days.
+// testSearchWithDisabledPerDayIndex shows what search results to expect when
+// data is first inserted with per-day index enabled and then with per-day index
+// disabled:
+//   - Data inserted with enabled per-day is not searchable with disabled
+//     per-day index.
+//   - Data inserted with disabled per-day index is not searchable with enabled
+//     per-day index.
 func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc) {
 	t := tc.T()
 
@@ -112,8 +97,8 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		})
 	}
 
-	// Start vmsingle with enabled per-day index, insert sample1, and confirm it
-	// is searchable.
+	// Start SUT with enabled per-day index, insert metric1, and confirm it is
+	// searchable.
 	sut := start("with-per-day-index", false)
 	sample1 := []string{"metric1 111 1704067200000"} // 2024-01-01T00:00:00Z
 	sut.PrometheusAPIV1ImportPrometheus(t, sample1, apptest.QueryOpts{})
@@ -130,8 +115,9 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		},
 	})
 
-	// Restart vmsingle with disabled per-day index, insert sample2, and confirm
-	// that both sample1 and sample2 is searchable.
+	// Restart SUT with disabled per-day index. This will activate global index.
+	// Insert metric2, and confirm that metric2 is searchable but metric1 is
+	// not.
 	tc.StopPrometheusWriteQuerier(sut)
 	sut = start("without-per-day-index", true)
 	sample2 := []string{"metric2 222 1704067200000"} // 2024-01-01T00:00:00Z
@@ -141,14 +127,9 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		start: "2024-01-01T00:00:00Z",
 		end:   "2024-01-01T23:59:59Z",
 		wantSeries: []map[string]string{
-			{"__name__": "metric1"},
 			{"__name__": "metric2"},
 		},
 		wantQueryResults: []*apptest.QueryResult{
-			{
-				Metric:  map[string]string{"__name__": "metric1"},
-				Samples: []*apptest.Sample{{Timestamp: 1704067200000, Value: float64(111)}},
-			},
 			{
 				Metric:  map[string]string{"__name__": "metric2"},
 				Samples: []*apptest.Sample{{Timestamp: 1704067200000, Value: float64(222)}},
@@ -156,21 +137,21 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		},
 	})
 
-	// Insert sample1 but for a different date, restart vmsingle with enabled
-	// per-day index and confirm that:
-	// - sample1 is searchable within the time range of Jan 1st
-	// - sample1 is not searchable within the time range of Jan 20th
-	// - sample1 is searchable within the time range of Jan 1st-20th (because
+	// Global index is still in use. Insert metric1 but for a different date
+	// (Jan 20th).
+	// Restart SUT with enabled per-day index and confirm that:
+	// - metric1 is searchable on Jan 1st
+	// - metric1 is not searchable on Jan 20th
+	// - metric1 is searchable within the time range of Jan 1st-20th (because
 	//   the metric1 metricID will be found in the per-day index for Jan 1st).
-	// - sample2 is not searchable when the time range is <= 40 days
-	// - sample2 becomes searchable when the time range is > 40 days
+	// - metric2 is not searchable.
 	sample3 := []string{"metric1 333 1705708800000"} // 2024-01-20T00:00:00Z
 	sut.PrometheusAPIV1ImportPrometheus(t, sample3, apptest.QueryOpts{})
 	sut.ForceFlush(t)
 	tc.StopPrometheusWriteQuerier(sut)
 	sut = start("with-per-day-index2", false)
 
-	// Time range is 1 day (Jan 1st) <= 40 days
+	// Time range is 1 day (Jan 1st).
 	assertSearchResults(sut, &opts{
 		start: "2024-01-01T00:00:00Z",
 		end:   "2024-01-01T23:59:59Z",
@@ -185,7 +166,7 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		},
 	})
 
-	// Time range is 1 day (Jan 20th) <= 40 days
+	// Time range is 1 day (Jan 20th).
 	assertSearchResults(sut, &opts{
 		start:            "2024-01-20T00:00:00Z",
 		end:              "2024-01-20T23:59:59Z",
@@ -193,7 +174,7 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		wantQueryResults: []*apptest.QueryResult{},
 	})
 
-	// Time range is 20 days (Jan 1st-20th) <= 40 days
+	// Time range is 20 days (Jan 1st-20th).
 	assertSearchResults(sut, &opts{
 		start: "2024-01-01T00:00:00Z",
 		end:   "2024-01-20T23:59:59Z",
@@ -217,7 +198,6 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 		end:   "2024-02-29T23:59:59Z",
 		wantSeries: []map[string]string{
 			{"__name__": "metric1"},
-			{"__name__": "metric2"},
 		},
 		wantQueryResults: []*apptest.QueryResult{
 			{
@@ -225,12 +205,6 @@ func testSearchWithDisabledPerDayIndex(tc *apptest.TestCase, start startSUTFunc)
 				Samples: []*apptest.Sample{
 					{Timestamp: 1704067200000, Value: float64(111)},
 					{Timestamp: 1705708800000, Value: float64(333)},
-				},
-			},
-			{
-				Metric: map[string]string{"__name__": "metric2"},
-				Samples: []*apptest.Sample{
-					{Timestamp: 1704067200000, Value: float64(222)},
 				},
 			},
 		},
@@ -279,12 +253,13 @@ func testClusterActiveTimeseriesMetric(t *testing.T, disablePerDayIndex bool) {
 		fmt.Sprintf("-storageDataPath=%s/vmstorage2-%t", tc.Dir(), disablePerDayIndex),
 		fmt.Sprintf("-disablePerDayIndex=%t", disablePerDayIndex),
 	})
+	vmstorages := []*apptest.Vmstorage{vmstorage1, vmstorage2}
 	vminsert := tc.MustStartVminsert("vminsert", []string{
 		"-storageNode=" + vmstorage1.VminsertAddr() + "," + vmstorage2.VminsertAddr(),
 	})
-
+	apptest.EnsureBlockingIngestion(t, vminsert, vmstorages)
 	vmcluster := &apptest.Vmcluster{
-		Vmstorages: []*apptest.Vmstorage{vmstorage1, vmstorage2},
+		Vmstorages: vmstorages,
 		Vminsert:   vminsert,
 	}
 

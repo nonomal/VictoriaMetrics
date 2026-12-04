@@ -1,6 +1,7 @@
 ---
 weight: 300
 title: Long-term support releases
+description: "Long-term support release lines for enterprise customers."
 menu:
   docs:
     parent: 'victoriametrics'
@@ -27,5 +28,5 @@ to [the latest available releases](https://docs.victoriametrics.com/victoriametr
 
 ## Currently supported LTS release lines
 
-- v1.122.x - the latest one is [v1.122.11 LTS release](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.122.11)
-- v1.110.x - the latest one is [v1.110.26 LTS release](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.110.26)
+- v1.148.x - the latest one is [v1.148.10 LTS release](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.148.10)
+- v1.136.x - the latest one is [v1.136.24 LTS release](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.136.24)

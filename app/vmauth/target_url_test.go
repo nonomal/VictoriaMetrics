@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
@@ -82,6 +83,96 @@ func TestDropPrefixParts(t *testing.T) {
 	f("/foo/bar/baz/", 4, "")
 }
 
+func TestUserInfoGetURLPrefixBySrcHeadersAndQueryArgs(t *testing.T) {
+	f := func(cfg, requestURI string, requestHeaders []string, expectedBackendURL string) {
+		t.Helper()
+
+		ac, err := parseAuthConfig([]byte(cfg))
+		if err != nil {
+			t.Fatalf("cannot parse config: %s", err)
+		}
+		ui := ac.UnauthorizedUser
+
+		u, err := url.Parse(requestURI)
+		if err != nil {
+			t.Fatalf("cannot parse %q: %s", requestURI, err)
+		}
+		h := make(http.Header)
+		for _, rh := range requestHeaders {
+			name, value, ok := strings.Cut(rh, ":")
+			if !ok {
+				t.Fatalf("missing ':' in request header %q", rh)
+			}
+			h.Add(name, strings.TrimSpace(value))
+		}
+
+		up, _, denied := ui.getURLPrefixAndHeaders(u, u.Host, h)
+		if denied {
+			t.Fatalf("unexpected denied request for %q", requestURI)
+		}
+		backendURL := ""
+		if up != nil {
+			backendURL = up.getBackendURL().url.String()
+		}
+		if backendURL != expectedBackendURL {
+			t.Fatalf("unexpected backend url; got %q; want %q", backendURL, expectedBackendURL)
+		}
+	}
+
+	headersAny := `
+unauthorized_user:
+  url_map:
+  - src_headers: ["AccountID: 1", "ProjectID: 0"]
+    url_prefix: http://backend
+`
+	f(headersAny, "/select", []string{"AccountID: 1", "ProjectID: 0"}, "http://backend")
+	f(headersAny, "/select", []string{"AccountID: 1", "ProjectID: 2"}, "http://backend")
+	f(headersAny, "/select", []string{"AccountID: 2", "ProjectID: 0"}, "http://backend")
+	f(headersAny, "/select", []string{"AccountID: 1"}, "http://backend")
+	f(headersAny, "/select", []string{"AccountID: 2", "ProjectID: 2"}, "")
+	f(headersAny, "/select", nil, "")
+
+	headersAll := `
+unauthorized_user:
+  url_map:
+  - src_headers: ["AccountID: 1", "ProjectID: 0"]
+    src_headers_match_all: true
+    url_prefix: http://backend
+`
+	f(headersAll, "/select", []string{"AccountID: 1", "ProjectID: 0"}, "http://backend")
+	f(headersAll, "/select", []string{"AccountID: 1", "ProjectID: 2"}, "")
+	f(headersAll, "/select", []string{"AccountID: 2", "ProjectID: 0"}, "")
+	f(headersAll, "/select", []string{"AccountID: 1"}, "")
+	f(headersAll, "/select", []string{"ProjectID: 0"}, "")
+	f(headersAll, "/select", nil, "")
+
+	queryArgsAny := `
+unauthorized_user:
+  url_map:
+  - src_query_args: ["foo=1", "bar=~b.+"]
+    url_prefix: http://backend
+`
+	f(queryArgsAny, "/select?foo=1&bar=baz", nil, "http://backend")
+	f(queryArgsAny, "/select?foo=1", nil, "http://backend")
+	f(queryArgsAny, "/select?bar=baz", nil, "http://backend")
+	f(queryArgsAny, "/select?foo=2&bar=x", nil, "")
+	f(queryArgsAny, "/select", nil, "")
+
+	queryArgsAll := `
+unauthorized_user:
+  url_map:
+  - src_query_args: ["foo=1", "bar=~b.+"]
+    src_query_args_match_all: true
+    url_prefix: http://backend
+`
+	f(queryArgsAll, "/select?foo=1&bar=baz", nil, "http://backend")
+	f(queryArgsAll, "/select?foo=2&foo=1&bar=baz", nil, "http://backend")
+	f(queryArgsAll, "/select?foo=1", nil, "")
+	f(queryArgsAll, "/select?bar=baz", nil, "")
+	f(queryArgsAll, "/select?foo=1&bar=x", nil, "")
+	f(queryArgsAll, "/select", nil, "")
+}
+
 func TestCreateTargetURLSuccess(t *testing.T) {
 	f := func(ui *UserInfo, requestURI, expectedTarget, expectedRequestHeaders, expectedResponseHeaders string,
 		expectedRetryStatusCodes []int, expectedLoadBalancingPolicy string, expectedDropSrcPathPrefixParts int) {
@@ -95,7 +186,10 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 			t.Fatalf("cannot parse %q: %s", requestURI, err)
 		}
 		u = normalizeURL(u)
-		up, hc := ui.getURLPrefixAndHeaders(u, u.Host, nil)
+		up, hc, denied := ui.getURLPrefixAndHeaders(u, u.Host, nil)
+		if denied {
+			t.Fatalf("unexpected denied request for %q", requestURI)
+		}
 		if up == nil {
 			t.Fatalf("cannot match available backend: %s", err)
 			return
@@ -174,7 +268,7 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 		},
 		RetryStatusCodes:       []int{503, 501},
 		LoadBalancingPolicy:    "first_available",
-		DropSrcPathPrefixParts: intp(2),
+		DropSrcPathPrefixParts: new(2),
 	}, "/a/b/c", "http://foo.bar/c", `bb: aaa`, `x: y`, []int{503, 501}, "first_available", 2)
 	f(&UserInfo{
 		URLPrefix: mustParseURL("http://foo.bar/federate"),
@@ -219,13 +313,13 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 				},
 				RetryStatusCodes:       []int{503, 500, 501},
 				LoadBalancingPolicy:    "first_available",
-				DropSrcPathPrefixParts: intp(1),
+				DropSrcPathPrefixParts: new(1),
 			},
 			{
 				SrcPaths:               getRegexs([]string{"/api/v1/write"}),
 				URLPrefix:              mustParseURL("http://vminsert/0/prometheus"),
 				RetryStatusCodes:       []int{},
-				DropSrcPathPrefixParts: intp(0),
+				DropSrcPathPrefixParts: new(0),
 			},
 			{
 				SrcPaths:  getRegexs([]string{"/metrics"}),
@@ -242,7 +336,7 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 			},
 		},
 		RetryStatusCodes:       []int{502},
-		DropSrcPathPrefixParts: intp(2),
+		DropSrcPathPrefixParts: new(2),
 	}
 	f(ui, "http://host42/vmsingle/api/v1/query?query=up&db=foo", "http://vmselect/0/prometheus/api/v1/query?db=foo&query=up",
 		"xx: aa\nyy: asdf", "qwe: rty", []int{503, 500, 501}, "first_available", 1)
@@ -259,7 +353,7 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 				SrcPaths:               getRegexs([]string{"/api/v1/write"}),
 				URLPrefix:              mustParseURL("http://vminsert/0/prometheus"),
 				RetryStatusCodes:       []int{},
-				DropSrcPathPrefixParts: intp(0),
+				DropSrcPathPrefixParts: new(0),
 			},
 			{
 				SrcPaths:  getRegexs([]string{"/metrics/a/b"}),
@@ -275,10 +369,23 @@ func TestCreateTargetURLSuccess(t *testing.T) {
 			},
 		},
 		RetryStatusCodes:       []int{502},
-		DropSrcPathPrefixParts: intp(2),
+		DropSrcPathPrefixParts: new(2),
 	}
 	f(ui, "https://foo-host/api/v1/write", "http://vminsert/0/prometheus/api/v1/write", "", "", []int{}, "least_loaded", 0)
 	f(ui, "https://foo-host/metrics/a/b", "http://metrics-server/b", "", "", []int{502}, "least_loaded", 2)
+
+	// `deny_paths` excludes a subset of paths matched by `src_paths`
+	ui = &UserInfo{
+		URLMaps: []URLMap{
+			{
+				SrcPaths:  getRegexs([]string{"/select/.*"}),
+				DenyPaths: getRegexs([]string{"/select/[^/]+/prometheus/api/v1/status/active_queries"}),
+				URLPrefix: mustParseURL("http://vmselect:8481"),
+			},
+		},
+	}
+	f(ui, "/select/0/prometheus/api/v1/query?query=up", "http://vmselect:8481/select/0/prometheus/api/v1/query?query=up",
+		"", "", nil, "least_loaded", 0)
 
 	// Complex routing regexp paths in `url_map`
 	ui = &UserInfo{
@@ -346,7 +453,7 @@ func TestUserInfoGetBackendURL_SRV(t *testing.T) {
 			t.Fatalf("cannot parse %q: %s", requestURI, err)
 		}
 		u = normalizeURL(u)
-		up, _ := ui.getURLPrefixAndHeaders(u, u.Host, nil)
+		up, _, _ := ui.getURLPrefixAndHeaders(u, u.Host, nil)
 		if up == nil {
 			t.Fatalf("cannot match available backend: %s", err)
 			return
@@ -425,7 +532,7 @@ func TestUserInfoGetBackendURL_SRVZeroBackends(t *testing.T) {
 			t.Fatalf("cannot parse %q: %s", requestURI, err)
 		}
 		u = normalizeURL(u)
-		up, _ := ui.getURLPrefixAndHeaders(u, u.Host, nil)
+		up, _, _ := ui.getURLPrefixAndHeaders(u, u.Host, nil)
 		if up == nil {
 			t.Fatalf("cannot match available backend: %s", err)
 		}
@@ -466,16 +573,19 @@ func TestUserInfoGetBackendURL_SRVZeroBackends(t *testing.T) {
 }
 
 func TestCreateTargetURLFailure(t *testing.T) {
-	f := func(ui *UserInfo, requestURI string) {
+	f := func(ui *UserInfo, requestURI string, expectedDenied bool) {
 		t.Helper()
 		u, err := url.Parse(requestURI)
 		if err != nil {
 			t.Fatalf("cannot parse %q: %s", requestURI, err)
 		}
 		u = normalizeURL(u)
-		up, hc := ui.getURLPrefixAndHeaders(u, u.Host, nil)
+		up, hc, denied := ui.getURLPrefixAndHeaders(u, u.Host, nil)
 		if up != nil {
 			t.Fatalf("unexpected non-empty up=%#v", up)
+		}
+		if denied != expectedDenied {
+			t.Fatalf("unexpected denied; got %v; want %v", denied, expectedDenied)
 		}
 		if hc.RequestHeaders != nil {
 			t.Fatalf("unexpected non-empty request headers: %s", headersToString(hc.RequestHeaders))
@@ -484,7 +594,7 @@ func TestCreateTargetURLFailure(t *testing.T) {
 			t.Fatalf("unexpected non-empty response headers: %s", headersToString(hc.ResponseHeaders))
 		}
 	}
-	f(&UserInfo{}, "/foo/bar")
+	f(&UserInfo{}, "/foo/bar", false)
 	f(&UserInfo{
 		URLMaps: []URLMap{
 			{
@@ -492,7 +602,18 @@ func TestCreateTargetURLFailure(t *testing.T) {
 				URLPrefix: mustParseURL("http://foobar/baz"),
 			},
 		},
-	}, "/api/v1/write")
+	}, "/api/v1/write", false)
+
+	// deny_paths excludes a subset of paths matched by src_paths
+	f(&UserInfo{
+		URLMaps: []URLMap{
+			{
+				SrcPaths:  getRegexs([]string{"/select/.*"}),
+				DenyPaths: getRegexs([]string{"/select/[^/]+/prometheus/api/v1/status/active_queries"}),
+				URLPrefix: mustParseURL("http://vmselect:8481"),
+			},
+		},
+	}, "/select/0/prometheus/api/v1/status/active_queries", true)
 }
 
 func headersToString(hs []*Header) string {

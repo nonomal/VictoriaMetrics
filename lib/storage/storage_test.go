@@ -1,13 +1,13 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -22,6 +22,8 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/uint64set"
 	"github.com/google/go-cmp/cmp"
 )
+
+var noDeadlineContext = context.Background()
 
 func TestReplaceAlternateRegexpsWithGraphiteWildcards(t *testing.T) {
 	f := func(q, resultExpected string) {
@@ -271,10 +273,10 @@ func TestUpdateCurrHourMetricIDs(t *testing.T) {
 
 func TestMetricRowMarshalUnmarshal(t *testing.T) {
 	var buf []byte
-	typ := reflect.TypeOf(&MetricRow{})
+	typ := reflect.TypeFor[*MetricRow]()
 	rng := rand.New(rand.NewSource(1))
 
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		v, ok := quick.Value(typ, rng)
 		if !ok {
 			t.Fatalf("cannot create random MetricRow via quick.Value")
@@ -312,7 +314,7 @@ func TestStorageOpenClose(t *testing.T) {
 		MaxHourlySeries: 1e5,
 		MaxDailySeries:  1e6,
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		s := MustOpenStorage(path, opts)
 		s.MustClose()
 	}
@@ -326,7 +328,7 @@ func TestStorageRandTimestamps(t *testing.T) {
 	}
 	s := MustOpenStorage(path, opts)
 	t.Run("serial", func(t *testing.T) {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			if err := testStorageRandTimestamps(s); err != nil {
 				t.Fatalf("error on iteration %d: %s", i, err)
 			}
@@ -336,17 +338,17 @@ func TestStorageRandTimestamps(t *testing.T) {
 	})
 	t.Run("concurrent", func(t *testing.T) {
 		ch := make(chan error, 3)
-		for i := 0; i < cap(ch); i++ {
+		for range cap(ch) {
 			go func() {
 				var err error
-				for i := 0; i < 2; i++ {
+				for range 2 {
 					err = testStorageRandTimestamps(s)
 				}
 				ch <- err
 			}()
 		}
 		tt := time.NewTimer(time.Second * 10)
-		for i := 0; i < cap(ch); i++ {
+		for i := range cap(ch) {
 			select {
 			case err := <-ch:
 				if err != nil {
@@ -367,15 +369,15 @@ func testStorageRandTimestamps(s *Storage) error {
 	const addsCount = 3
 	rng := rand.New(rand.NewSource(1))
 
-	for i := 0; i < addsCount; i++ {
+	for range addsCount {
 		var mrs []MetricRow
 		var mn MetricName
 		mn.Tags = []Tag{
 			{[]byte("job"), []byte("webservice")},
 			{[]byte("instance"), []byte("1.2.3.4")},
 		}
-		for j := 0; j < rowsPerAdd; j++ {
-			mn.MetricGroup = []byte(fmt.Sprintf("metric_%d", rng.Intn(100)))
+		for range int(rowsPerAdd) {
+			mn.MetricGroup = fmt.Appendf(nil, "metric_%d", rng.Intn(100))
 			metricNameRaw := mn.marshalRaw(nil)
 			timestamp := currentTime - int64((rng.Float64()-0.2)*float64(2*s.retentionMsecs))
 			value := rng.NormFloat64() * 1e11
@@ -403,6 +405,10 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 	defer testRemoveAll(t)
 
 	const numMonths = 10
+	start := time.Date(1971, 1, 1, 0, 0, 0, 0, time.UTC)
+	middle := start.AddDate(0, (numMonths-1)/2, 0)
+	end := start.AddDate(0, numMonths-1, 0)
+
 	s := MustOpenStorage(t.Name(), OpenOptions{})
 
 	var metricGroupName = []byte("metric")
@@ -444,7 +450,7 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 	assertDeleteSeries := func(want int) {
 		t.Helper()
 
-		n, err := s.DeleteSeries(nil, []*TagFilters{tfs}, 1e5)
+		n, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e5)
 		if err != nil {
 			t.Fatalf("error in DeleteSeries: %s", err)
 		}
@@ -457,10 +463,10 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 	assertCountMonthsWithLabels := func(count int) {
 		t.Helper()
 
-		ts := time.Unix(0, 0)
+		ts := start
 		n := 0
 		for range numMonths {
-			lns, err := s.SearchLabelNames(nil, nil, TimeRange{ts.UnixMilli(), ts.UnixMilli()}, 1e5, 1e9, noDeadline)
+			lns, err := s.SearchLabelNames(noDeadlineContext, nil, nil, TimeRange{ts.UnixMilli(), ts.UnixMilli()}, 1e5, 1e9)
 			if err != nil {
 				t.Fatalf("error in SearchLabelNames: %s", err)
 				return
@@ -482,9 +488,9 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 		var search Search
 		defer search.MustClose()
 
-		search.Init(nil, s, []*TagFilters{tfs}, TimeRange{0, math.MaxInt64}, 1e5, noDeadline)
+		search.Init(noDeadlineContext, nil, s, []*TagFilters{tfs}, TimeRange{start.UnixMilli(), math.MaxInt64}, 1e5)
 		n := 0
-		for search.NextMetricBlock() {
+		for search.NextMetricBlock(noDeadlineContext) {
 			var b Block
 			search.MetricBlockRef.BlockRef.MustReadBlock(&b)
 			n += b.RowsCount()
@@ -498,10 +504,6 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 	}
 	// Verify no metrics exist
 	assertCountRows(0)
-
-	start := time.Unix(0, 0)
-	middle := start.AddDate(0, (numMonths-1)/2, 0)
-	end := start.AddDate(0, numMonths-1, 0)
 
 	// Add some rows and flush, so next DeleteSeries() can delete them
 	addRows(start, middle, false)
@@ -529,113 +531,87 @@ func TestStorageDeletePendingSeries(t *testing.T) {
 }
 
 func TestStorageDeleteSeries(t *testing.T) {
-	path := "TestStorageDeleteSeries"
-	s := MustOpenStorage(path, OpenOptions{})
+	defer testRemoveAll(t)
 
-	// Verify no label names exist
-	lns, err := s.SearchLabelNames(nil, nil, TimeRange{}, 1e5, 1e9, noDeadline)
-	if err != nil {
-		t.Fatalf("error in SearchLabelNames() at the start: %s", err)
-	}
-	if len(lns) != 0 {
-		t.Fatalf("found non-empty tag keys at the start: %q", lns)
-	}
-
-	t.Run("serial", func(t *testing.T) {
-		for i := 0; i < 3; i++ {
-			if err = testStorageDeleteSeries(s, 0); err != nil {
-				t.Fatalf("unexpected error on iteration %d: %s", i, err)
-			}
-
-			// Re-open the storage in order to check how deleted metricIDs
-			// are persisted.
-			s.MustClose()
-			s = MustOpenStorage(path, OpenOptions{})
+	for _, concurrency := range []int{1, 4} {
+		for _, disablePerDayIndex := range []bool{false, true} {
+			name := fmt.Sprintf("concurrency=%d/disablePerDayIndex=%t", concurrency, disablePerDayIndex)
+			t.Run(name, func(t *testing.T) {
+				testStorageDeleteSeries(t, concurrency, disablePerDayIndex)
+			})
 		}
-	})
-
-	t.Run("concurrent", func(t *testing.T) {
-		ch := make(chan error, 3)
-		for i := 0; i < cap(ch); i++ {
-			go func(workerNum int) {
-				var err error
-				for j := 0; j < 2; j++ {
-					err = testStorageDeleteSeries(s, workerNum)
-					if err != nil {
-						break
-					}
-				}
-				ch <- err
-			}(i)
-		}
-		tt := time.NewTimer(30 * time.Second)
-		for i := 0; i < cap(ch); i++ {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("unexpected error on iteration %d: %s", i, err)
-				}
-			case <-tt.C:
-				t.Fatalf("timeout on iteration %d", i)
-			}
-		}
-	})
-
-	// Verify no more tag keys exist
-	lns, err = s.SearchLabelNames(nil, nil, TimeRange{}, 1e5, 1e9, noDeadline)
-	if err != nil {
-		t.Fatalf("error in SearchLabelNames after the test: %s", err)
 	}
-	if len(lns) != 0 {
-		t.Fatalf("found non-empty tag keys after the test: %q", lns)
-	}
-
-	s.MustClose()
-	fs.MustRemoveDir(path)
 }
 
-func testStorageDeleteSeries(s *Storage, workerNum int) error {
+func testStorageDeleteSeries(t *testing.T, concurrency int, disablePerDayIndex bool) {
+	tr := TimeRange{
+		MinTimestamp: time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2026, 1, 15, 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
+	}
+
+	s := MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: disablePerDayIndex,
+	})
+	defer s.MustClose()
+
+	errs := make([]error, concurrency)
+	var wg sync.WaitGroup
+	for workerNum := range concurrency {
+		wg.Go(func() {
+			var err error
+			for range 10 {
+				err = testStorageDeleteSeriesForWorker(workerNum, s, tr)
+				if err != nil {
+					break
+				}
+			}
+			errs[workerNum] = err
+		})
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("[worker %d] %s", i, err)
+		}
+	}
+}
+
+func testStorageDeleteSeriesForWorker(workerNum int, s *Storage, tr TimeRange) error {
 	rng := rand.New(rand.NewSource(1))
 	const rowsPerMetric = 100
 	const metricsCount = 30
-
-	workerTag := []byte(fmt.Sprintf("workerTag_%d", workerNum))
+	workerTag := fmt.Appendf(nil, "workerTag_%d", workerNum)
 
 	lnsAll := make(map[string]bool)
 	lnsAll["__name__"] = true
-	for i := 0; i < metricsCount; i++ {
-		var mrs []MetricRow
-		var mn MetricName
-		job := fmt.Sprintf("job_%d_%d", i, workerNum)
-		instance := fmt.Sprintf("instance_%d_%d", i, workerNum)
-		mn.Tags = []Tag{
-			{[]byte("job"), []byte(job)},
-			{[]byte("instance"), []byte(instance)},
-			{workerTag, []byte("foobar")},
+	for i := range metricsCount {
+		mn := MetricName{
+			MetricGroup: fmt.Appendf(nil, "metric_%d_%d", i, workerNum),
+			Tags: []Tag{
+				{[]byte("job"), fmt.Appendf(nil, "job_%d_%d", i, workerNum)},
+				{[]byte("instance"), fmt.Appendf(nil, "instance_%d_%d", i, workerNum)},
+				{workerTag, []byte("foobar")},
+			},
 		}
 		for i := range mn.Tags {
 			lnsAll[string(mn.Tags[i].Key)] = true
 		}
-		mn.MetricGroup = []byte(fmt.Sprintf("metric_%d_%d", i, workerNum))
-		metricNameRaw := mn.marshalRaw(nil)
 
-		for j := 0; j < rowsPerMetric; j++ {
-			timestamp := rng.Int63n(1e10)
-			value := rng.NormFloat64() * 1e6
-
-			mr := MetricRow{
-				MetricNameRaw: metricNameRaw,
-				Timestamp:     timestamp,
-				Value:         value,
-			}
-			mrs = append(mrs, mr)
+		var mrs []MetricRow
+		for range rowsPerMetric {
+			mrs = append(mrs, MetricRow{
+				MetricNameRaw: mn.marshalRaw(nil),
+				Timestamp:     tr.MinTimestamp + rng.Int63n(tr.MaxTimestamp-tr.MinTimestamp),
+				Value:         rng.NormFloat64() * 1e6,
+			})
 		}
 		s.AddRows(mrs, defaultPrecisionBits)
 	}
 	s.DebugFlush()
 
 	// Verify tag values exist
-	tvs, err := s.SearchLabelValues(nil, string(workerTag), nil, TimeRange{}, 1e5, 1e9, noDeadline)
+	tvs, err := s.SearchLabelValues(noDeadlineContext, nil, string(workerTag), nil, tr, 1e5, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelValues before metrics removal: %w", err)
 	}
@@ -644,7 +620,7 @@ func testStorageDeleteSeries(s *Storage, workerNum int) error {
 	}
 
 	// Verify tag keys exist
-	lns, err := s.SearchLabelNames(nil, nil, TimeRange{}, 1e5, 1e9, noDeadline)
+	lns, err := s.SearchLabelNames(noDeadlineContext, nil, nil, tr, 1e5, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelNames before metrics removal: %w", err)
 	}
@@ -652,22 +628,20 @@ func testStorageDeleteSeries(s *Storage, workerNum int) error {
 		return fmt.Errorf("unexpected label names before metrics removal: %w", err)
 	}
 
-	var sr Search
-	tr := TimeRange{
-		MinTimestamp: 0,
-		MaxTimestamp: 2e10,
-	}
-	metricBlocksCount := func(tfs *TagFilters) int {
-		// Verify the number of blocks
+	countMetricBlocks := func(tfs *TagFilters) (int, error) {
+		var sr Search
+		sr.Init(noDeadlineContext, nil, s, []*TagFilters{tfs}, tr, 1e5)
+		defer sr.MustClose()
 		n := 0
-		sr.Init(nil, s, []*TagFilters{tfs}, tr, 1e5, noDeadline)
-		for sr.NextMetricBlock() {
+		for sr.NextMetricBlock(noDeadlineContext) {
 			n++
 		}
-		sr.MustClose()
-		return n
+		if err := sr.Error(); err != nil {
+			return 0, err
+		}
+		return n, nil
 	}
-	for i := 0; i < metricsCount; i++ {
+	for i := range metricsCount {
 		tfs := NewTagFilters()
 		if err := tfs.Add(nil, []byte("metric_.+"), false, true); err != nil {
 			return fmt.Errorf("cannot add regexp tag filter: %w", err)
@@ -676,25 +650,35 @@ func testStorageDeleteSeries(s *Storage, workerNum int) error {
 		if err := tfs.Add([]byte("job"), []byte(job), false, false); err != nil {
 			return fmt.Errorf("cannot add job tag filter: %w", err)
 		}
-		if n := metricBlocksCount(tfs); n == 0 {
+		n, err := countMetricBlocks(tfs)
+		if err != nil {
+			return fmt.Errorf("failed to count metric blocks for tfs=%s: %w", tfs, err)
+		}
+		if n == 0 {
 			return fmt.Errorf("expecting non-zero number of metric blocks for tfs=%s", tfs)
 		}
-		deletedCount, err := s.DeleteSeries(nil, []*TagFilters{tfs}, 1e9)
+		deletedCount, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e9)
 		if err != nil {
 			return fmt.Errorf("cannot delete metrics: %w", err)
 		}
+		s.DebugFlush()
 		if deletedCount == 0 {
 			return fmt.Errorf("expecting non-zero number of deleted metrics on iteration %d", i)
 		}
-		if n := metricBlocksCount(tfs); n != 0 {
+		n, err = countMetricBlocks(tfs)
+		if err != nil {
+			return fmt.Errorf("failed to count metric blocks for tfs=%s: %w", tfs, err)
+		}
+		if n != 0 {
 			return fmt.Errorf("expecting zero metric blocks after DeleteSeries call for tfs=%s; got %d blocks", tfs, n)
 		}
 
 		// Try deleting empty tfss
-		deletedCount, err = s.DeleteSeries(nil, nil, 1e9)
+		deletedCount, err = s.DeleteSeries(noDeadlineContext, nil, nil, 1e9)
 		if err != nil {
 			return fmt.Errorf("cannot delete empty tfss: %w", err)
 		}
+		s.DebugFlush()
 		if deletedCount != 0 {
 			return fmt.Errorf("expecting zero deleted metrics for empty tfss; got %d", deletedCount)
 		}
@@ -702,13 +686,17 @@ func testStorageDeleteSeries(s *Storage, workerNum int) error {
 
 	// Make sure no more metrics left for the given workerNum
 	tfs := NewTagFilters()
-	if err := tfs.Add(nil, []byte(fmt.Sprintf("metric_.+_%d", workerNum)), false, true); err != nil {
+	if err := tfs.Add(nil, fmt.Appendf(nil, "metric_.+_%d", workerNum), false, true); err != nil {
 		return fmt.Errorf("cannot add regexp tag filter for worker metrics: %w", err)
 	}
-	if n := metricBlocksCount(tfs); n != 0 {
+	n, err := countMetricBlocks(tfs)
+	if err != nil {
+		return fmt.Errorf("failed to count metric blocks for tfs=%s: %w", tfs, err)
+	}
+	if n != 0 {
 		return fmt.Errorf("expecting zero metric blocks after deleting all the metrics; got %d blocks", n)
 	}
-	tvs, err = s.SearchLabelValues(nil, string(workerTag), nil, TimeRange{}, 1e5, 1e9, noDeadline)
+	tvs, err = s.SearchLabelValues(noDeadlineContext, nil, string(workerTag), nil, tr, 1e5, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelValues after all the metrics are removed: %w", err)
 	}
@@ -724,12 +712,7 @@ func checkLabelNames(lns []string, lnsExpected map[string]bool) error {
 		return fmt.Errorf("unexpected number of label names found; got %d; want at least %d; lns=%q, lnsExpected=%v", len(lns), len(lnsExpected), lns, lnsExpected)
 	}
 	hasItem := func(s string, lns []string) bool {
-		for _, labelName := range lns {
-			if s == labelName {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(lns, s)
 	}
 	for labelName := range lnsExpected {
 		if !hasItem(labelName, lns) {
@@ -771,7 +754,7 @@ func TestStorageDeleteSeries_EmptyFilters(t *testing.T) {
 		if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 		}
-		got, err := s.SearchMetricNames(nil, []*TagFilters{tfs}, tr, 1e9, noDeadline)
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
 		if err != nil {
 			t.Fatalf("SearchMetricNames() failed unexpectedly: %v", err)
 		}
@@ -792,7 +775,7 @@ func TestStorageDeleteSeries_EmptyFilters(t *testing.T) {
 	// Confirm that metric names have been written to the index.
 	assertAllMetricNames(allMetricNames)
 
-	got, err := s.DeleteSeries(nil, []*TagFilters{}, 1e9)
+	got, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{}, 1e9)
 	if err != nil {
 		t.Fatalf("DeleteSeries() failed unexpectedly: %v", err)
 	}
@@ -829,7 +812,7 @@ func TestStorageDeleteSeries_TooManyTimeseries(t *testing.T) {
 		if err := tfs.Add(nil, []byte("metric.*"), false, true); err != nil {
 			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 		}
-		got, err := s.DeleteSeries(nil, []*TagFilters{tfs}, opts.maxMetrics)
+		got, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, opts.maxMetrics)
 		if got := err != nil; got != opts.wantErr {
 			t.Errorf("unmet error expectation: got %t, want %t", got, opts.wantErr)
 		}
@@ -870,6 +853,85 @@ func TestStorageDeleteSeries_TooManyTimeseries(t *testing.T) {
 			wantCount:  1000,
 		})
 	})
+}
+
+func TestStorageDeleteSeries_AddAgainInOneBatch(t *testing.T) {
+	defer testRemoveAll(t)
+
+	s := MustOpenStorage(t.Name(), OpenOptions{})
+	defer s.MustClose()
+
+	var mn MetricName
+	mn.MetricGroup = []byte("metric")
+	metricNameRaw := mn.marshalRaw(nil)
+
+	tfs := NewTagFilters()
+	if err := tfs.Add(nil, mn.MetricGroup, false, false); err != nil {
+		t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+	}
+
+	start := time.Date(1971, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// addRows adds one row per month starting from the given month in a single batch.
+	addRows := func(from time.Time, numMonths int) {
+		mrs := make([]MetricRow, numMonths)
+		for i := range mrs {
+			mrs[i] = MetricRow{
+				MetricNameRaw: metricNameRaw,
+				Timestamp:     from.AddDate(0, i, 0).UnixMilli(),
+				Value:         1,
+			}
+		}
+		s.AddRows(mrs, defaultPrecisionBits)
+		s.DebugFlush()
+	}
+
+	assertCountRows := func(want int) {
+		t.Helper()
+
+		var search Search
+		defer search.MustClose()
+
+		search.Init(noDeadlineContext, nil, s, []*TagFilters{tfs}, TimeRange{start.UnixMilli(), math.MaxInt64}, 1e5)
+		n := 0
+		for search.NextMetricBlock(noDeadlineContext) {
+			var b Block
+			search.MetricBlockRef.BlockRef.MustReadBlock(&b)
+			n += b.RowsCount()
+		}
+		if err := search.Error(); err != nil {
+			t.Fatalf("error in Search: %s", err)
+		}
+		if n != want {
+			t.Fatalf("unexpected rows count; got %d; want %d", n, want)
+		}
+	}
+
+	// Add rows for the last 36 of 60 months and delete them.
+	addRows(start.AddDate(0, 24, 0), 36)
+	assertCountRows(36)
+
+	n, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e5)
+	if err != nil {
+		t.Fatalf("DeleteSeries() failed unexpectedly: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("unexpected number of deleted series; got %d; want 1", n)
+	}
+	assertCountRows(0)
+
+	// Add rows for all 60 months in a single batch. The batch starts in
+	// partitions without the deleted series, so the rows in partitions with
+	// the deleted series must get a new series instead of the deleted one.
+	addRows(start, 60)
+	assertCountRows(60)
+
+	// Verify the deleted series wasn't reused.
+	var m Metrics
+	s.UpdateMetrics(&m)
+	if got := m.NewTimeseriesCreated; got != 2 {
+		t.Fatalf("unexpected number of created series; got %d; want 2", got)
+	}
 }
 
 func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
@@ -929,7 +991,7 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 	assertMetricNameCached := func(metricNameRaw []byte, want bool) {
 		t.Helper()
 		var v legacyTSID
-		if got := s.getTSIDFromCache(&v, metricNameRaw); got != want {
+		if got := s.getTSIDByMetricNameFromCache(&v, metricNameRaw); got != want {
 			t.Errorf("unexpected %q metric name in TSID cache: got %t, want %t", string(metricNameRaw), got, want)
 		}
 	}
@@ -940,7 +1002,7 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 		defer s.tb.PutPartitions(ptws)
 
 		if got, want := len(ptws), 1; got != want {
-			t.Fatalf("unexpected partitions count for %v: got %d, want %d", &tr, got, want)
+			t.Fatalf("unexpected partitions count for %s: got %d, want %d", &tr, got, want)
 		}
 		idb := ptws[0].pt.idb
 		tfssTR := tr
@@ -950,10 +1012,13 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 		if idb.tr.MaxTimestamp < tfssTR.MaxTimestamp {
 			tfssTR.MaxTimestamp = idb.tr.MaxTimestamp
 		}
-		tfssKey := marshalTagFiltersKey(nil, tfss, tr)
-		_, got := idb.getMetricIDsFromTagFiltersCache(nil, tfssKey)
-		if got != want {
-			t.Errorf("unexpected tag filters in cache %v %v: got %t, want %t", tfss, &tr, got, want)
+		minDate, maxDate := tfssTR.DateRange()
+		for date := minDate; date <= maxDate; date++ {
+			tfssKey := idb.marshalTagFiltersKey(nil, tfss, date)
+			_, got := idb.getMetricIDsFromTagFiltersCache(nil, tfssKey)
+			if got != want {
+				t.Errorf("unexpected tag filters in cache %v %s: got %t, want %t", tfss, dateToString(date), got, want)
+			}
 		}
 	}
 
@@ -993,7 +1058,7 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 
 	searchMetricNames := func(tfss []*TagFilters, tr TimeRange, wantMetricCount int) {
 		t.Helper()
-		metrics, err := s.SearchMetricNames(nil, tfss, tr, 2, noDeadline)
+		metrics, err := s.SearchMetricNames(noDeadlineContext, nil, tfss, tr, 2)
 		if err != nil {
 			t.Fatalf("SearchMetricNames() failed unexpectedly: %v", err)
 		}
@@ -1205,7 +1270,7 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 
 	deleteSeries := func(tfss []*TagFilters, want int) {
 		t.Helper()
-		got, err := s.DeleteSeries(nil, tfss, 2)
+		got, err := s.DeleteSeries(noDeadlineContext, nil, tfss, 2)
 		if err != nil {
 			t.Fatalf("DeleteSeries() failed unexpectedly: %v", err)
 		}
@@ -1236,7 +1301,9 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 	assertDeletedMetricIDsCacheSize(month2, 0)
 
 	// Delete metric2. TSID cache not must be cleared. Tag filters for month2
-	// must be cleared and deletedMetricIDsCache size for month2 must be 1.
+	// must be cleared but created again for month1 (because searching for
+	// metricIDs happens across all indexDBs and causes re-population of tfss
+	// cache). deletedMetricIDsCache size for month2 must be 1.
 	deleteSeries(tfssMetric2, 1)
 
 	assertMetricNameCached(mr1Month1.MetricNameRaw, true)
@@ -1244,7 +1311,7 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 	assertMetricNameCached(mr3Month1.MetricNameRaw, true)
 	assertTagFiltersCached(tfssMetric1, month1, false)
 	assertTagFiltersCached(tfssMetric1, month2, false)
-	assertTagFiltersCached(tfssMetric2, month1, false)
+	assertTagFiltersCached(tfssMetric2, month1, true)
 	assertTagFiltersCached(tfssMetric2, month2, false)
 	assertTagFiltersCached(tfssMetric3, month1, false)
 	assertTagFiltersCached(tfssMetric3, month2, false)
@@ -1255,7 +1322,8 @@ func TestStorageDeleteSeries_CachesAreUpdatedOrReset(t *testing.T) {
 	assertDeletedMetricIDsCacheSize(month1, 1)
 	assertDeletedMetricIDsCacheSize(month2, 1)
 
-	// Delete metric3. TSID cache not must be cleared.
+	// Delete metric3. TSID cache not must be cleared. Tag filters cache for
+	// month1 and 2 must be cleared, because metric3 existed in both months.
 	// deletedMetricIDsCache size for month1 and 2 must be 2.
 	deleteSeries(tfssMetric3, 1)
 
@@ -1302,7 +1370,7 @@ func TestStorageDeleteSeriesFromPrevAndCurrIndexDB(t *testing.T) {
 		if err := tfs.Add(nil, []byte(".*"), false, true); err != nil {
 			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 		}
-		got, err := s.DeleteSeries(nil, []*TagFilters{tfs}, 1e9)
+		got, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e9)
 		if err != nil {
 			t.Fatalf("could not delete series unexpectedly: %v", err)
 		}
@@ -1353,12 +1421,12 @@ func TestStorageRegisterMetricNamesConcurrent(t *testing.T) {
 	path := "TestStorageRegisterMetricNamesConcurrent"
 	s := MustOpenStorage(path, OpenOptions{})
 	ch := make(chan error, 3)
-	for i := 0; i < cap(ch); i++ {
+	for range cap(ch) {
 		go func() {
 			ch <- testStorageRegisterMetricNames(s)
 		}()
 	}
-	for i := 0; i < cap(ch); i++ {
+	for range cap(ch) {
 		select {
 		case err := <-ch:
 			if err != nil {
@@ -1377,7 +1445,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 	const addsCount = 10
 
 	addIDsMap := make(map[string]struct{})
-	for i := 0; i < addsCount; i++ {
+	for i := range addsCount {
 		var mrs []MetricRow
 		var mn MetricName
 		addID := fmt.Sprintf("%d", i)
@@ -1388,8 +1456,8 @@ func testStorageRegisterMetricNames(s *Storage) error {
 			{[]byte("add_id"), []byte(addID)},
 		}
 		now := timestampFromTime(time.Now())
-		for j := 0; j < metricsPerAdd; j++ {
-			mn.MetricGroup = []byte(fmt.Sprintf("metric_%d", j))
+		for j := range int(metricsPerAdd) {
+			mn.MetricGroup = fmt.Appendf(nil, "metric_%d", j)
 			metricNameRaw := mn.marshalRaw(nil)
 
 			mr := MetricRow{
@@ -1416,7 +1484,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 		"instance",
 		"job",
 	}
-	lns, err := s.SearchLabelNames(nil, nil, TimeRange{0, math.MaxInt64}, 100, 1e9, noDeadline)
+	lns, err := s.SearchLabelNames(noDeadlineContext, nil, nil, TimeRange{0, math.MaxInt64}, 100, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelNames: %w", err)
 	}
@@ -1433,7 +1501,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 		MinTimestamp: start,
 		MaxTimestamp: end,
 	}
-	lns, err = s.SearchLabelNames(nil, nil, tr, 100, 1e9, noDeadline)
+	lns, err = s.SearchLabelNames(noDeadlineContext, nil, nil, tr, 100, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelNames: %w", err)
 	}
@@ -1443,7 +1511,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 	}
 
 	// Verify that SearchLabelValues returns correct result.
-	addIDs, err := s.SearchLabelValues(nil, "add_id", nil, TimeRange{0, math.MaxInt64}, addsCount+100, 1e9, noDeadline)
+	addIDs, err := s.SearchLabelValues(noDeadlineContext, nil, "add_id", nil, TimeRange{0, math.MaxInt64}, addsCount+100, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelValues: %w", err)
 	}
@@ -1453,7 +1521,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 	}
 
 	// Verify that SearchLabelValues with the specified time range returns correct result.
-	addIDs, err = s.SearchLabelValues(nil, "add_id", nil, tr, addsCount+100, 1e9, noDeadline)
+	addIDs, err = s.SearchLabelValues(noDeadlineContext, nil, "add_id", nil, tr, addsCount+100, 1e9)
 	if err != nil {
 		return fmt.Errorf("error in SearchLabelValues: %w", err)
 	}
@@ -1467,7 +1535,7 @@ func testStorageRegisterMetricNames(s *Storage) error {
 	if err := tfs.Add([]byte("add_id"), []byte("0"), false, false); err != nil {
 		return fmt.Errorf("unexpected error in TagFilters.Add: %w", err)
 	}
-	metricNames, err := s.SearchMetricNames(nil, []*TagFilters{tfs}, tr, metricsPerAdd*addsCount*100+100, noDeadline)
+	metricNames, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, metricsPerAdd*addsCount*100+100)
 	if err != nil {
 		return fmt.Errorf("error in SearchMetricNames: %w", err)
 	}
@@ -1517,13 +1585,13 @@ func TestStorageAddRowsConcurrent(t *testing.T) {
 	}
 	s := MustOpenStorage(path, opts)
 	ch := make(chan error, 3)
-	for i := 0; i < cap(ch); i++ {
+	for i := range cap(ch) {
 		go func(n int) {
 			rLocal := rand.New(rand.NewSource(int64(n)))
 			ch <- testStorageAddRows(rLocal, s)
 		}(i)
 	}
-	for i := 0; i < cap(ch); i++ {
+	for range cap(ch) {
 		select {
 		case err := <-ch:
 			if err != nil {
@@ -1548,8 +1616,8 @@ func testGenerateMetricRowsWithPrefix(rng *rand.Rand, rows uint64, prefix string
 		{[]byte("job"), []byte("webservice")},
 		{[]byte("instance"), []byte("1.2.3.4")},
 	}
-	for i := 0; i < int(rows); i++ {
-		mn.MetricGroup = []byte(fmt.Sprintf("%s_%d", prefix, i))
+	for i := range int(rows) {
+		mn.MetricGroup = fmt.Appendf(nil, "%s_%d", prefix, i)
 		metricNameRaw := mn.marshalRaw(nil)
 		timestamp := rng.Int63n(tr.MaxTimestamp-tr.MinTimestamp) + tr.MinTimestamp
 		value := rng.NormFloat64() * 1e6
@@ -1570,7 +1638,7 @@ func testStorageAddRows(rng *rand.Rand, s *Storage) error {
 
 	maxTimestamp := timestampFromTime(time.Now())
 	minTimestamp := maxTimestamp - s.retentionMsecs + 3600*1000
-	for i := 0; i < addsCount; i++ {
+	for range addsCount {
 		mrs := testGenerateMetricRows(rng, rowsPerAdd, minTimestamp, maxTimestamp)
 		s.AddRows(mrs, defaultPrecisionBits)
 	}
@@ -1766,7 +1834,7 @@ func TestStorageDeleteStaleSnapshots(t *testing.T) {
 	const addsCount = 10
 	maxTimestamp := timestampFromTime(time.Now())
 	minTimestamp := maxTimestamp - s.retentionMsecs
-	for i := 0; i < addsCount; i++ {
+	for range addsCount {
 		mrs := testGenerateMetricRows(rng, rowsPerAdd, minTimestamp, maxTimestamp)
 		s.AddRows(mrs, defaultPrecisionBits)
 	}
@@ -1813,18 +1881,19 @@ func TestStorageRowsNotAdded(t *testing.T) {
 	defer testRemoveAll(t)
 
 	type options struct {
-		name        string
-		retention   time.Duration
-		mrs         []MetricRow
-		tr          TimeRange
-		wantMetrics *Metrics
+		name           string
+		retention      time.Duration
+		maxBackfillAge time.Duration
+		mrs            []MetricRow
+		tr             TimeRange
+		wantMetrics    *Metrics
 	}
 	f := func(opts *options) {
 		t.Helper()
 
 		var gotMetrics Metrics
 		path := fmt.Sprintf("%s/%s", t.Name(), opts.name)
-		s := MustOpenStorage(path, OpenOptions{Retention: opts.retention})
+		s := MustOpenStorage(path, OpenOptions{Retention: opts.retention, MaxBackfillAge: opts.maxBackfillAge})
 		defer s.MustClose()
 		s.AddRows(opts.mrs, defaultPrecisionBits)
 		s.DebugFlush()
@@ -1883,7 +1952,7 @@ func TestStorageRowsNotAdded(t *testing.T) {
 	})
 
 	retention = 48 * time.Hour
-	minTimestamp = time.Now().Add(7 * 24 * time.Hour).UnixMilli()
+	minTimestamp = maxUnixMilli + 1
 	maxTimestamp = minTimestamp + 1000
 	f(&options{
 		name:      "TooBigTimestamps",
@@ -1893,6 +1962,22 @@ func TestStorageRowsNotAdded(t *testing.T) {
 		wantMetrics: &Metrics{
 			RowsReceivedTotal:   numRows,
 			TooBigTimestampRows: numRows,
+		},
+	})
+
+	retention = retentionMax
+	maxBackfillAge := 48 * time.Hour
+	minTimestamp = time.Now().Add(-maxBackfillAge - time.Hour).UnixMilli()
+	maxTimestamp = minTimestamp + 1000
+	f(&options{
+		name:           "TooSmallTimestampsForMaxBackfillAge",
+		retention:      retention,
+		maxBackfillAge: maxBackfillAge,
+		mrs:            testGenerateMetricRows(rng, numRows, minTimestamp, maxTimestamp),
+		tr:             TimeRange{minTimestamp, maxTimestamp},
+		wantMetrics: &Metrics{
+			RowsReceivedTotal:     numRows,
+			TooSmallTimestampRows: numRows,
 		},
 	})
 
@@ -2002,7 +2087,7 @@ func testCountAllMetricNames(s *Storage, tr TimeRange) int {
 	if err := tfsAll.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 		panic(fmt.Sprintf("unexpected error in TagFilters.Add: %v", err))
 	}
-	names, err := s.SearchMetricNames(nil, []*TagFilters{tfsAll}, tr, 1e9, noDeadline)
+	names, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfsAll}, tr, 1e9)
 	if err != nil {
 		panic(fmt.Sprintf("SearchMetricNames() failed unexpectedly: %v", err))
 	}
@@ -2030,7 +2115,9 @@ func TestStorageSearchMetricNames_VariousTimeRanges(t *testing.T) {
 		}
 		slices.Sort(want)
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
@@ -2039,7 +2126,7 @@ func TestStorageSearchMetricNames_VariousTimeRanges(t *testing.T) {
 		if err := tfss.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 		}
-		got, err := s.SearchMetricNames(nil, []*TagFilters{tfss}, tr, 1e9, noDeadline)
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfss}, tr, 1e9)
 		if err != nil {
 			t.Fatalf("SearchMetricNames() failed unexpectedly: %v", err)
 		}
@@ -2110,7 +2197,7 @@ func TestStorageSearchMetricNames_TooManyTimeseries(t *testing.T) {
 			tfss = append(tfss, tfs)
 		}
 
-		names, err := s.SearchMetricNames(nil, tfss, opts.tr, opts.maxMetrics, noDeadline)
+		names, err := s.SearchMetricNames(noDeadlineContext, nil, tfss, opts.tr, opts.maxMetrics)
 		gotErr := err != nil
 		if gotErr != opts.wantErr {
 			t.Errorf("SearchMetricNames(%v, %v, %d): unexpected error: got %v, want error to happen %v", []any{
@@ -2288,12 +2375,14 @@ func TestStorageSearchLabelNames_VariousTimeRanges(t *testing.T) {
 		want = append(want, "__name__")
 		slices.Sort(want)
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
 
-		got, err := s.SearchLabelNames(nil, nil, tr, 1e9, 1e9, noDeadline)
+		got, err := s.SearchLabelNames(noDeadlineContext, nil, nil, tr, 1e9, 1e9)
 		if err != nil {
 			t.Fatalf("SearchLabelNames() failed unexpectedly: %v", err)
 		}
@@ -2337,12 +2426,14 @@ func TestStorageSearchLabelValues_VariousTimeRanges(t *testing.T) {
 		}
 		slices.Sort(want)
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
 
-		got, err := s.SearchLabelValues(nil, "label", nil, tr, 1e9, 1e9, noDeadline)
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, "label", nil, tr, 1e9, 1e9)
 		if err != nil {
 			t.Fatalf("SearchLabelValues() failed unexpectedly: %v", err)
 		}
@@ -2377,12 +2468,14 @@ func TestStorageSearchTagValueSuffixes_VariousTimeRanges(t *testing.T) {
 		}
 		slices.Sort(want)
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
 
-		got, err := s.SearchTagValueSuffixes(nil, tr, "", "prefix.", '.', 1e9, noDeadline)
+		got, err := s.SearchTagValueSuffixes(noDeadlineContext, nil, tr, "", "prefix.", '.', 1e9)
 		if err != nil {
 			t.Fatalf("SearchTagValueSuffixes() failed unexpectedly: %v", err)
 		}
@@ -2416,12 +2509,14 @@ func TestStorageSearchGraphitePaths_VariousTimeRanges(t *testing.T) {
 		}
 		slices.Sort(want)
 
-		s := MustOpenStorage(t.Name(), OpenOptions{})
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: time.Duration(math.MaxInt64),
+		})
 		defer s.MustClose()
 		s.AddRows(mrs, defaultPrecisionBits)
 		s.DebugFlush()
 
-		got, err := s.SearchGraphitePaths(nil, tr, []byte("*.*"), 1e9, noDeadline)
+		got, err := s.SearchGraphitePaths(noDeadlineContext, nil, tr, []byte("*.*"), 1e9)
 		if err != nil {
 			t.Fatalf("SearchTagGraphitePaths() failed unexpectedly: %v", err)
 		}
@@ -2464,6 +2559,116 @@ func testStorageOpOnVariousTimeRanges(t *testing.T, op func(t *testing.T, tr Tim
 			MaxTimestamp: time.Date(2000, 12, 31, 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
 		})
 	})
+
+	t.Run("future-1h", func(t *testing.T) {
+		now := time.Now().UTC()
+		op(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour()+1, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour()+2, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+	t.Run("future-1d", func(t *testing.T) {
+		now := time.Now().UTC()
+		op(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day()+1, 1, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day()+2, 1, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+	t.Run("future-1m", func(t *testing.T) {
+		now := time.Now().UTC()
+		op(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month()+2, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+	t.Run("future-1y", func(t *testing.T) {
+		now := time.Now().UTC()
+		op(t, TimeRange{
+			MinTimestamp: time.Date(now.Year()+1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year()+2, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+	t.Run("future-limit", func(t *testing.T) {
+		maxTime := time.UnixMilli(maxUnixMilli).UTC()
+		op(t, TimeRange{
+			MinTimestamp: maxTime.Add(-24 * time.Hour).UnixMilli(),
+			MaxTimestamp: maxTime.UnixMilli(),
+		})
+	})
+}
+
+func TestStorageSearchLabelValues_SingleFilterOnLabelName(t *testing.T) {
+	defer testRemoveAll(t)
+
+	const N = 1000
+
+	tr := TimeRange{
+		MinTimestamp: time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		MaxTimestamp: time.Date(2024, 12, 15, 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
+	}
+	step := (tr.MaxTimestamp - tr.MinTimestamp) / N
+	mrs := make([]MetricRow, N)
+	allMetricNames := make([]string, N)
+	allLabelValues := make([]string, N)
+
+	for i := range int64(N) {
+		metricName := fmt.Sprintf("metric_%03d", i)
+		labelValue := fmt.Sprintf("value_%03d", i)
+		mn := MetricName{
+			MetricGroup: []byte(metricName),
+			Tags: []Tag{
+				{
+					Key:   []byte("label"),
+					Value: []byte(labelValue),
+				},
+			},
+		}
+
+		mrs[i].MetricNameRaw = mn.marshalRaw(nil)
+		mrs[i].Timestamp = tr.MinTimestamp + i*step
+		mrs[i].Value = float64(i)
+		allMetricNames[i] = metricName
+		allLabelValues[i] = labelValue
+	}
+
+	s := MustOpenStorage(t.Name(), OpenOptions{})
+	defer s.MustClose()
+	s.AddRows(mrs, defaultPrecisionBits)
+	s.DebugFlush()
+
+	f := func(label, k, v string, isNegative, isRegex bool, tr TimeRange, maxLabelValues, maxMetrics int, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte(k), []byte(v), isNegative, isRegex); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, label, []*TagFilters{tfs}, tr, maxLabelValues, maxMetrics)
+		if err != nil {
+			t.Fatalf("SearchLabelValues() failed unexpectedly: %v", err)
+		}
+		slices.Sort(got)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label values (-want, +got):\n%s", diff)
+		}
+	}
+
+	wantAllMetricNames := allMetricNames
+	wantAllLabelValues := allLabelValues
+	f("", "", "metric_.*", false, true, tr, N+1, N+1, wantAllMetricNames)
+	f("__name__", "", "metric_.*", false, true, tr, N+1, N+1, wantAllMetricNames)
+	f("label", "label", "value_.*", false, true, tr, N+1, N+1, wantAllLabelValues)
+
+	var wantEvery10thMetricName []string
+	var wantEvery10thLabelValue []string
+	for i := range N {
+		if i%10 == 0 {
+			wantEvery10thMetricName = append(wantEvery10thMetricName, allMetricNames[i])
+			wantEvery10thLabelValue = append(wantEvery10thLabelValue, allLabelValues[i])
+		}
+	}
+	f("", "", "metric_[0-9]{2}0", false, true, tr, N+1, N+1, wantEvery10thMetricName)
+	f("__name__", "", "metric_[0-9]{2}0", false, true, tr, N+1, N+1, wantEvery10thMetricName)
+	f("label", "label", "value_[0-9]{2}0", false, true, tr, N+1, N+1, wantEvery10thLabelValue)
 }
 
 func TestStorageSearchLabelValues_EmptyValuesAreNotReturned(t *testing.T) {
@@ -2507,7 +2712,7 @@ func TestStorageSearchLabelValues_EmptyValuesAreNotReturned(t *testing.T) {
 	s.DebugFlush()
 
 	assertSearchLabelValues := func(labelName string, want []string) {
-		got, err := s.SearchLabelValues(nil, labelName, nil, tr, 1e9, 1e9, noDeadline)
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, labelName, nil, tr, 1e9, 1e9)
 		if err != nil {
 			t.Fatalf("SearchLabelValues() failed unexpectedly: %v", err)
 		}
@@ -2527,8 +2732,9 @@ func TestStorageSearchLabelValues_EmptyValuesAreNotReturned(t *testing.T) {
 func TestStorageGetSeriesCount(t *testing.T) {
 	defer testRemoveAll(t)
 
-	// Inserts the numMetrics of the same metrics for each time range from trs
-	// and then gets the series count and compares it with wanted value.
+	// Inserts the numMetrics of the same metrics for each day of time range
+	// from trs and then gets the series count and compares it with wanted
+	// value.
 	f := func(numMetrics int, trs []TimeRange, want uint64) {
 		t.Helper()
 
@@ -2545,14 +2751,16 @@ func TestStorageGetSeriesCount(t *testing.T) {
 		s := MustOpenStorage(t.Name(), OpenOptions{})
 		defer s.MustClose()
 		for _, tr := range trs {
-			for j := range mrs {
-				mrs[j].Timestamp = tr.MinTimestamp + rand.Int63n(tr.MaxTimestamp-tr.MinTimestamp)
+			for timestamp := tr.MinTimestamp; timestamp <= tr.MaxTimestamp; timestamp += msecPerDay {
+				for j := range mrs {
+					mrs[j].Timestamp = timestamp + rand.Int63n(msecPerDay-1)
+				}
+				s.AddRows(mrs, defaultPrecisionBits)
 			}
-			s.AddRows(mrs, defaultPrecisionBits)
 		}
 		s.DebugFlush()
 
-		got, err := s.GetSeriesCount(noDeadline)
+		got, err := s.GetSeriesCount(noDeadlineContext)
 		if err != nil {
 			t.Fatalf("GetSeriesCount() failed unexpectedly: %v", err)
 		}
@@ -2561,28 +2769,31 @@ func TestStorageGetSeriesCount(t *testing.T) {
 		}
 	}
 
-	const numMetrics = 100
+	const (
+		numDays    = 20
+		numMetrics = 100
+	)
 	month := func(m int) TimeRange {
 		return TimeRange{
 			MinTimestamp: time.Date(2024, time.Month(m), 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
-			MaxTimestamp: time.Date(2024, time.Month(m), 20, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(2024, time.Month(m), numDays, 0, 0, 0, 0, time.UTC).UnixMilli(),
 		}
 	}
 	var want uint64
 
 	oneMonth := []TimeRange{month(1)}
 	// no index inflation since the metrics are inserted only to one indexDB
-	want = numMetrics
+	want = numMetrics * numDays
 	f(numMetrics, oneMonth, want)
 
 	twoMonths := []TimeRange{month(1), month(2)}
 	// index inflation since the same metrics are inserted into two partitions.
-	want = numMetrics * 2
+	want = numMetrics * numDays * 2
 	f(numMetrics, twoMonths, want)
 
 	fourMonths := []TimeRange{month(1), month(2), month(3), month(4)}
 	// index inflation since the same metrics are inserted into four partitions.
-	want = numMetrics * 4
+	want = numMetrics * numDays * 4
 	f(numMetrics, fourMonths, want)
 }
 
@@ -2630,23 +2841,28 @@ func TestStorageGetTSDBStatus(t *testing.T) {
 	var got, want *TSDBStatus
 
 	// Check the date on which there is no data.
-	got, err := s.GetTSDBStatus(nil, nil, date-1, "", 6, 1e9, noDeadline)
+	got, err := s.GetTSDBStatus(noDeadlineContext, nil, nil, date-1, "", 6, 1e9)
 	if err != nil {
 		t.Fatalf("GetTSDBStatus() failed unexpectedly: %v", err)
 	}
-	want = &TSDBStatus{
-		SeriesCountByMetricName:      []TopHeapEntry{},
-		SeriesCountByLabelName:       []TopHeapEntry{},
-		SeriesCountByFocusLabelValue: []TopHeapEntry{},
-		SeriesCountByLabelValuePair:  []TopHeapEntry{},
-		LabelValueCountByLabelName:   []TopHeapEntry{},
+	want = &TSDBStatus{}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("unexpected label values (-want, +got):\n%s", diff)
 	}
+
+	// With partition index we can no longer support zero date to report stats
+	// for the entire retention period. Expect empty status.
+	got, err = s.GetTSDBStatus(noDeadlineContext, nil, nil, globalIndexDate, "", 6, 1e9)
+	if err != nil {
+		t.Fatalf("GetTSDBStatus() failed unexpectedly: %v", err)
+	}
+	want = &TSDBStatus{}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("unexpected label values (-want, +got):\n%s", diff)
 	}
 
 	// Check the date on which there is data.
-	got, err = s.GetTSDBStatus(nil, nil, date, "label_0000", 6, 1e9, noDeadline)
+	got, err = s.GetTSDBStatus(noDeadlineContext, nil, nil, date, "label_0000", 6, 1e9)
 	if err != nil {
 		t.Fatalf("GetTSDBStatus() failed unexpectedly: %v", err)
 	}
@@ -2696,138 +2912,7 @@ func TestStorageGetTSDBStatus(t *testing.T) {
 	}
 }
 
-func TestStorageAdjustTimeRange(t *testing.T) {
-	defer testRemoveAll(t)
-
-	f := func(disablePerDayIndex bool, searchTR, idbTR, want TimeRange) {
-		t.Helper()
-
-		s := MustOpenStorage(t.Name(), OpenOptions{
-			DisablePerDayIndex: disablePerDayIndex,
-		})
-		defer s.MustClose()
-		if got := s.adjustTimeRange(searchTR, idbTR); got != want {
-			t.Errorf("unexpected time range: got %v, want %v", &got, &want)
-		}
-	}
-
-	legacyIDBTimeRange := TimeRange{
-		MinTimestamp: 0,
-		MaxTimestamp: math.MaxInt64,
-	}
-	partitionIDBTimeRange := TimeRange{
-		MinTimestamp: time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
-		MaxTimestamp: time.Date(2025, 2, 28, 23, 59, 59, 999_999_999, time.UTC).UnixMilli(),
-	}
-	var searchTimeRange TimeRange
-
-	// Zero search time range is adjusted to globalIndexTimeRange regardless
-	// whether the -disablePerDayIndex flag is set or not.
-	searchTimeRange = TimeRange{}
-	f(false, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is smaller than a month (and therefore < 40 days)
-	// and is fully included into the partition idb time range.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange. Otherwise it must remain the same
-	// after the adjustment.
-	searchTimeRange = TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MinTimestamp + msecPerDay,
-		MaxTimestamp: partitionIDBTimeRange.MaxTimestamp - msecPerDay,
-	}
-	f(false, searchTimeRange, legacyIDBTimeRange, searchTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, searchTimeRange)
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is the same as partition idb time range.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange for both legacy and parition idb.
-	// Otherwise:
-	// - For the legacy idb: it must remain the same
-	// - For the partition idb: it must be replaced with globalIndexTimeRange.
-	searchTimeRange = partitionIDBTimeRange
-	f(false, searchTimeRange, legacyIDBTimeRange, searchTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is smaller than 40 days and fully includes the
-	// partition idb time range.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange for both legacy and parition idb.
-	// Otherwise:
-	// - For the legacy idb: it must remain the same
-	// - For the partition idb: it must be replaced with globalIndexTimeRange.
-	searchTimeRange = TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MinTimestamp - msecPerDay,
-		MaxTimestamp: partitionIDBTimeRange.MaxTimestamp + msecPerDay,
-	}
-	f(false, searchTimeRange, legacyIDBTimeRange, searchTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is 41 days and fully includes the partition idb
-	// time range.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange for both legacy and parition idb.
-	// Otherwise it must be replaced with globalIndexTimeRange for both legacy
-	// and partition idbs.
-	searchTimeRange = TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MinTimestamp - msecPerDay,
-		MaxTimestamp: partitionIDBTimeRange.MinTimestamp + 41*msecPerDay,
-	}
-	f(false, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is smaller than 40 days and overlaps with partition
-	// idb time range on the left.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange for both legacy and parition idb.
-	// Otherwise:
-	// - For the legacy idb: it must remain the same
-	// - For the partition idb: the MinTimestamp must be adjusted to match the
-	// partition idb time range MinTimestamp.
-	searchTimeRange = TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MinTimestamp - msecPerDay,
-		MaxTimestamp: partitionIDBTimeRange.MinTimestamp + msecPerDay,
-	}
-	f(false, searchTimeRange, legacyIDBTimeRange, searchTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MinTimestamp,
-		MaxTimestamp: searchTimeRange.MaxTimestamp,
-	})
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-
-	// The search time range is smaller than 40 days and overlaps with partition
-	// idb time range on the right.
-	// If -disablePerDayIndex is set, the effective search time range is
-	// expected to be globalIndexTimeRange for both legacy and parition idb.
-	// Otherwise:
-	// - For the legacy idb, it must remain the same
-	// - For the partition idb: its MaxTimestamp must be adjusted to match the
-	//   partition idb time range MaxTimestamp.
-	searchTimeRange = TimeRange{
-		MinTimestamp: partitionIDBTimeRange.MaxTimestamp - msecPerDay,
-		MaxTimestamp: partitionIDBTimeRange.MaxTimestamp + msecPerDay,
-	}
-	f(false, searchTimeRange, legacyIDBTimeRange, searchTimeRange)
-	f(false, searchTimeRange, partitionIDBTimeRange, TimeRange{
-		MinTimestamp: searchTimeRange.MinTimestamp,
-		MaxTimestamp: partitionIDBTimeRange.MaxTimestamp,
-	})
-	f(true, searchTimeRange, legacyIDBTimeRange, globalIndexTimeRange)
-	f(true, searchTimeRange, partitionIDBTimeRange, globalIndexTimeRange)
-}
-
-type testStorageSearchWithoutPerDayIndexOptions struct {
+type testStorageSearchWithoutIndexOptions struct {
 	mrs                []MetricRow
 	assertSearchResult func(t *testing.T, s *Storage, tr TimeRange, want any)
 	alwaysPerTimeRange bool // If true, use wantPerTimeRange instead of wantAll
@@ -2836,16 +2921,16 @@ type testStorageSearchWithoutPerDayIndexOptions struct {
 	wantEmpty          any
 }
 
-// testStorageSearchWithoutPerDayIndex tests how the search behaves when the
+// testStorageSearchWithoutIndex tests how the search behaves when the
 // per-day index is disabled. This function is expected to be called by
 // functions that test a particular search operation, such as GetTSDBStatus(),
 // SearchMetricNames(), etc.
-func testStorageSearchWithoutPerDayIndex(t *testing.T, opts *testStorageSearchWithoutPerDayIndexOptions) {
+func testStorageSearchWithoutIndex(t *testing.T, opts *testStorageSearchWithoutIndexOptions) {
 	defer testRemoveAll(t)
 
-	// The data is inserted and the search is performed when the per-day index
-	// is enabled.
-	t.Run("InsertAndSearchWithPerDayIndex", func(t *testing.T) {
+	// The data is inserted and the search is performed when per-day index is
+	// enabled.
+	t.Run("Add-PerDay/Search-PerDay", func(t *testing.T) {
 		s := MustOpenStorage(t.Name(), OpenOptions{
 			DisablePerDayIndex: false,
 		})
@@ -2857,9 +2942,9 @@ func testStorageSearchWithoutPerDayIndex(t *testing.T, opts *testStorageSearchWi
 		s.MustClose()
 	})
 
-	//  The data is inserted and the search is performed when the per-day index
-	//  is disabled.
-	t.Run("InsertAndSearchWithoutPerDayIndex", func(t *testing.T) {
+	// The data is inserted and the search is performed when per-day index is
+	// disabled.
+	t.Run("Add-Global/Search-Global", func(t *testing.T) {
 		s := MustOpenStorage(t.Name(), OpenOptions{
 			DisablePerDayIndex: true,
 		})
@@ -2874,9 +2959,9 @@ func testStorageSearchWithoutPerDayIndex(t *testing.T, opts *testStorageSearchWi
 		s.MustClose()
 	})
 
-	// The data is inserted when the per-day index is enabled but the search is
-	// performed when the per-day index is disabled.
-	t.Run("InsertWithPerDayIndexSearchWithout", func(t *testing.T) {
+	// The data is inserted when per-day index are enabled.
+	// The search is performed when per-day index is disabled.
+	t.Run("Add-PerDay/Search-Global", func(t *testing.T) {
 		s := MustOpenStorage(t.Name(), OpenOptions{
 			DisablePerDayIndex: false,
 		})
@@ -2887,52 +2972,39 @@ func testStorageSearchWithoutPerDayIndex(t *testing.T, opts *testStorageSearchWi
 		s = MustOpenStorage(t.Name(), OpenOptions{
 			DisablePerDayIndex: true,
 		})
-		for tr, want := range opts.wantPerTimeRange {
-			if !opts.alwaysPerTimeRange {
-				want = opts.wantAll
-			}
-			opts.assertSearchResult(t, s, tr, want)
-		}
-		s.MustClose()
-	})
-
-	// The data is inserted when the per-day index is disabled but the search is
-	// performed when the per-day index is enabled. This case also shows that
-	// registering metric names recovers the per-day index.
-	t.Run("InsertWithoutPerDayIndexSearchWith", func(t *testing.T) {
-		s := MustOpenStorage(t.Name(), OpenOptions{
-			DisablePerDayIndex: true,
-		})
-		s.AddRows(opts.mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.MustClose()
-
-		s = MustOpenStorage(t.Name(), OpenOptions{
-			DisablePerDayIndex: false,
-		})
-
 		for tr := range opts.wantPerTimeRange {
 			opts.assertSearchResult(t, s, tr, opts.wantEmpty)
 		}
+		s.MustClose()
+	})
 
-		// Verify that search result contains correct label values after populating
-		// per-day index by registering metric names.
-		s.RegisterMetricNames(nil, opts.mrs)
+	// The data is inserted when per-day index is disabled.
+	// The search is performed when per-day index is enabled.
+	t.Run("Add-Global/Search-PerDay", func(t *testing.T) {
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			DisablePerDayIndex: true,
+		})
+		s.AddRows(opts.mrs, defaultPrecisionBits)
 		s.DebugFlush()
-		for tr, want := range opts.wantPerTimeRange {
-			opts.assertSearchResult(t, s, tr, want)
+		s.MustClose()
+
+		s = MustOpenStorage(t.Name(), OpenOptions{
+			DisablePerDayIndex: false,
+		})
+		for tr := range opts.wantPerTimeRange {
+			opts.assertSearchResult(t, s, tr, opts.wantEmpty)
 		}
 		s.MustClose()
 	})
 }
 
-func TestStorageGetTSDBStatusWithoutPerDayIndex(t *testing.T) {
+func TestStorageGetTSDBStatusWithoutIndex(t *testing.T) {
 	const (
 		days = 4
 		rows = 10
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        &TSDBStatus{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          &TSDBStatus{TotalSeries: days * rows},
@@ -2942,7 +3014,7 @@ func TestStorageGetTSDBStatusWithoutPerDayIndex(t *testing.T) {
 			MinTimestamp: time.Date(2024, 1, day, 0, 0, 0, 0, time.UTC).UnixMilli(),
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			name := fmt.Sprintf("metric_%d", rows*day+row)
 			mn := &MetricName{
 				MetricGroup: []byte(name),
@@ -2961,7 +3033,7 @@ func TestStorageGetTSDBStatusWithoutPerDayIndex(t *testing.T) {
 		t.Helper()
 
 		date := uint64(tr.MinTimestamp) / msecPerDay
-		gotStatus, err := s.GetTSDBStatus(nil, nil, date, "", 10, 1e6, noDeadline)
+		gotStatus, err := s.GetTSDBStatus(noDeadlineContext, nil, nil, date, "", 10, 1e6)
 		if err != nil {
 			t.Fatalf("GetTSDBStatus(%v) failed unexpectedly", &tr)
 		}
@@ -2972,16 +3044,16 @@ func TestStorageGetTSDBStatusWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageSearchMetricNamesWithoutPerDayIndex(t *testing.T) {
+func TestStorageSearchMetricNamesWithoutIndex(t *testing.T) {
 	const (
 		days = 4
 		rows = 10
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        []string{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          []string{},
@@ -2992,7 +3064,7 @@ func TestStorageSearchMetricNamesWithoutPerDayIndex(t *testing.T) {
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
 		var want []string
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			name := fmt.Sprintf("metric_%d", rows*day+row)
 			mn := &MetricName{
 				MetricGroup: []byte(name),
@@ -3016,7 +3088,7 @@ func TestStorageSearchMetricNamesWithoutPerDayIndex(t *testing.T) {
 		if err := tfsAll.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 			panic(fmt.Sprintf("unexpected error in TagFilters.Add: %v", err))
 		}
-		got, err := s.SearchMetricNames(nil, []*TagFilters{tfsAll}, tr, 1e6, noDeadline)
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfsAll}, tr, 1e6)
 		if err != nil {
 			t.Fatalf("SearchMetricNames(%v) failed unexpectedly: %v", &tr, err)
 		}
@@ -3033,16 +3105,16 @@ func TestStorageSearchMetricNamesWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageSearchLabelNamesWithoutPerDayIndex(t *testing.T) {
+func TestStorageSearchLabelNamesWithoutIndex(t *testing.T) {
 	const (
 		days = 4
 		rows = 10
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        []string{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          []string{},
@@ -3053,7 +3125,7 @@ func TestStorageSearchLabelNamesWithoutPerDayIndex(t *testing.T) {
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
 		var want []string
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			labelName := fmt.Sprintf("job_%d", rows*day+row)
 			mn := &MetricName{
 				MetricGroup: []byte("metric"),
@@ -3076,7 +3148,7 @@ func TestStorageSearchLabelNamesWithoutPerDayIndex(t *testing.T) {
 
 	opts.assertSearchResult = func(t *testing.T, s *Storage, tr TimeRange, want any) {
 		t.Helper()
-		got, err := s.SearchLabelNames(nil, []*TagFilters{}, tr, 1e6, 1e6, noDeadline)
+		got, err := s.SearchLabelNames(noDeadlineContext, nil, []*TagFilters{}, tr, 1e6, 1e6)
 		if err != nil {
 			t.Fatalf("SearchLabelNames(%v) failed unexpectedly: %v", &tr, err)
 		}
@@ -3087,17 +3159,17 @@ func TestStorageSearchLabelNamesWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageSearchLabelValuesWithoutPerDayIndex(t *testing.T) {
+func TestStorageSearchLabelValuesWithoutIndex(t *testing.T) {
 	const (
 		days      = 4
 		rows      = 10
 		labelName = "job"
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        []string{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          []string{},
@@ -3108,7 +3180,7 @@ func TestStorageSearchLabelValuesWithoutPerDayIndex(t *testing.T) {
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
 		var want []string
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			labelValue := fmt.Sprintf("webservice_%d", rows*day+row)
 			mn := &MetricName{
 				MetricGroup: []byte("metric"),
@@ -3130,7 +3202,7 @@ func TestStorageSearchLabelValuesWithoutPerDayIndex(t *testing.T) {
 
 	opts.assertSearchResult = func(t *testing.T, s *Storage, tr TimeRange, want any) {
 		t.Helper()
-		got, err := s.SearchLabelValues(nil, labelName, []*TagFilters{}, tr, 1e6, 1e6, noDeadline)
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, labelName, []*TagFilters{}, tr, 1e6, 1e6)
 		if err != nil {
 			t.Fatalf("SearchLabelValues(%v) failed unexpectedly: %v", &tr, err)
 		}
@@ -3141,17 +3213,17 @@ func TestStorageSearchLabelValuesWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageSearchTagValueSuffixesWithoutPerDayIndex(t *testing.T) {
+func TestStorageSearchTagValueSuffixesWithoutIndex(t *testing.T) {
 	const (
 		days           = 4
 		rows           = 10
 		tagValuePrefix = "metric."
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        []string{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          []string{},
@@ -3161,7 +3233,7 @@ func TestStorageSearchTagValueSuffixesWithoutPerDayIndex(t *testing.T) {
 			MinTimestamp: time.Date(2024, 1, day, 0, 0, 0, 0, time.UTC).UnixMilli(),
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			metricName := fmt.Sprintf("%sday%d.row%d", tagValuePrefix, day, row)
 			mn := &MetricName{
 				MetricGroup: []byte(metricName),
@@ -3180,7 +3252,7 @@ func TestStorageSearchTagValueSuffixesWithoutPerDayIndex(t *testing.T) {
 
 	opts.assertSearchResult = func(t *testing.T, s *Storage, tr TimeRange, want any) {
 		t.Helper()
-		got, err := s.SearchTagValueSuffixes(nil, tr, "", tagValuePrefix, '.', 1e6, noDeadline)
+		got, err := s.SearchTagValueSuffixes(noDeadlineContext, nil, tr, "", tagValuePrefix, '.', 1e6)
 		if err != nil {
 			t.Fatalf("SearchTagValueSuffixes(%v) failed unexpectedly: %v", &tr, err)
 		}
@@ -3191,16 +3263,16 @@ func TestStorageSearchTagValueSuffixesWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageSearchGraphitePathsWithoutPerDayIndex(t *testing.T) {
+func TestStorageSearchGraphitePathsWithoutIndex(t *testing.T) {
 	const (
 		days = 4
 		rows = 10
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:        []string{},
 		wantPerTimeRange: make(map[TimeRange]any),
 		wantAll:          []string{},
@@ -3211,7 +3283,7 @@ func TestStorageSearchGraphitePathsWithoutPerDayIndex(t *testing.T) {
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
 		want := make([]string, rows)
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			metricName := fmt.Sprintf("day%d.row%d", day, row)
 			mn := &MetricName{
 				MetricGroup: []byte(metricName),
@@ -3230,7 +3302,7 @@ func TestStorageSearchGraphitePathsWithoutPerDayIndex(t *testing.T) {
 
 	opts.assertSearchResult = func(t *testing.T, s *Storage, tr TimeRange, want any) {
 		t.Helper()
-		got, err := s.SearchGraphitePaths(nil, tr, []byte("*.*"), 1e6, noDeadline)
+		got, err := s.SearchGraphitePaths(noDeadlineContext, nil, tr, []byte("*.*"), 1e6)
 		if err != nil {
 			t.Fatalf("SearchGraphitePaths(%v) failed unexpectedly: %v", &tr, err)
 		}
@@ -3241,16 +3313,16 @@ func TestStorageSearchGraphitePathsWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageQueryWithoutPerDayIndex(t *testing.T) {
+func TestStorageQueryWithoutIndex(t *testing.T) {
 	const (
 		days = 4
 		rows = 10
 	)
 	rng := rand.New(rand.NewSource(1))
-	opts := testStorageSearchWithoutPerDayIndexOptions{
+	opts := testStorageSearchWithoutIndexOptions{
 		wantEmpty:          []MetricRow(nil),
 		wantPerTimeRange:   make(map[TimeRange]any),
 		alwaysPerTimeRange: true,
@@ -3261,7 +3333,7 @@ func TestStorageQueryWithoutPerDayIndex(t *testing.T) {
 			MaxTimestamp: time.Date(2024, 1, day, 23, 59, 59, 999, time.UTC).UnixMilli(),
 		}
 		var want []MetricRow
-		for row := 0; row < rows; row++ {
+		for row := range rows {
 			seqNumber := rows*day + row
 			name := fmt.Sprintf("metric_%d", seqNumber)
 			mn := &MetricName{
@@ -3291,161 +3363,201 @@ func TestStorageQueryWithoutPerDayIndex(t *testing.T) {
 		}
 	}
 
-	testStorageSearchWithoutPerDayIndex(t, &opts)
+	testStorageSearchWithoutIndex(t, &opts)
 }
 
-func TestStorageAddRows_SamplesWithZeroDate(t *testing.T) {
+func TestStorageAddRowsWithZeroDate(t *testing.T) {
 	defer testRemoveAll(t)
 
-	f := func(t *testing.T, disablePerDayIndex bool) {
-		t.Helper()
-
-		s := MustOpenStorage(t.Name(), OpenOptions{
-			DisablePerDayIndex: disablePerDayIndex,
+	for _, disablePerDayIndex := range []bool{false, true} {
+		name := fmt.Sprintf("disablePerDayIndex=%t", disablePerDayIndex)
+		t.Run(name, func(t *testing.T) {
+			testStorageAddRowsWithZeroDate(t, disablePerDayIndex)
 		})
-		defer s.MustClose()
+	}
+}
 
-		mn := MetricName{MetricGroup: []byte("metric")}
-		mr := MetricRow{MetricNameRaw: mn.marshalRaw(nil)}
-		for range 10 {
-			mr.Timestamp = rand.Int63n(msecPerDay)
-			mr.Value = float64(rand.Intn(1000))
-			s.AddRows([]MetricRow{mr}, defaultPrecisionBits)
-			s.DebugFlush()
-			// Reset TSID cache so that insertion takes the path that involves
-			// checking whether the index contains metricName->TSID mapping.
-			s.resetAndSaveTSIDCache()
+func testStorageAddRowsWithZeroDate(t *testing.T, disablePerDayIndex bool) {
+	s := MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: disablePerDayIndex,
+	})
+	defer s.MustClose()
+
+	const numDays = 4
+	var metricNamesAll []string
+	labelNamesAll := []string{"__name__", "label"}
+	var labelValuesAll []string
+	mrs := make([]MetricRow, numDays)
+	for day := range numDays {
+		metricName := fmt.Sprintf("metric_%02d", day)
+		labelName := fmt.Sprintf("label_%02d", day)
+		labelValue := fmt.Sprintf("value_%02d", day)
+
+		if day != 0 {
+			metricNamesAll = append(metricNamesAll, metricName)
+			labelNamesAll = append(labelNamesAll, labelName)
+			labelValuesAll = append(labelValuesAll, labelValue)
 		}
 
-		want := 1
-		firstUnixDay := TimeRange{
-			MinTimestamp: 0,
-			MaxTimestamp: msecPerDay - 1,
+		mn := MetricName{
+			MetricGroup: []byte(metricName),
+			Tags: []Tag{
+				{Key: []byte(labelName), Value: []byte("value")},
+				{Key: []byte("label"), Value: []byte(labelValue)},
+			},
 		}
-		if got := s.newTimeseriesCreated.Load(); got != uint64(want) {
-			t.Errorf("unexpected new timeseries count: got %d, want %d", got, want)
+		mn.sortTags()
+
+		mrs[day].MetricNameRaw = mn.marshalRaw(nil)
+		mrs[day].Timestamp = int64(day * msecPerDay)
+	}
+
+	s.AddRows(mrs, defaultPrecisionBits)
+	s.DebugFlush()
+	if got, want := s.newTimeseriesCreated.Load(), uint64(numDays-1); got != want {
+		t.Fatalf("unexpected new timeseries count: got %d, want %d", got, want)
+	}
+	if got, want := s.tooSmallTimestampRows.Load(), uint64(1); got != want {
+		t.Fatalf("unexpected rows with too small timestamp: got %d, want %d", got, want)
+	}
+
+	assertMetricNames := func(tr TimeRange, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add(nil, []byte("metric_.*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 		}
-		if got := testCountAllMetricNames(s, firstUnixDay); got != want {
-			t.Errorf("unexpected metric name count: got %d, want %d", got, want)
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
+		if err != nil {
+			t.Fatalf("SearchMetricNames(%v, %v) failed unexpectedly: %v", tfs, &tr, err)
 		}
-		if got := testCountAllMetricIDs(s, firstUnixDay); got != want {
-			t.Errorf("unexpected metric id count: got %d, want %d", got, want)
+		for i, name := range got {
+			var mn MetricName
+			if err := mn.UnmarshalString(name); err != nil {
+				t.Fatalf("Could not unmarshal metric name %q: %v", name, err)
+			}
+			got[i] = string(mn.MetricGroup)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected metric names (-want, +got):\n%s", diff)
+		}
+	}
+	assertLabelNames := func(tr TimeRange, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add(nil, []byte("metric_.*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		got, err := s.SearchLabelNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9, 1e9)
+		if err != nil {
+			t.Fatalf("SearchLabelNames(%v, %v) failed unexpectedly: %s", tfs, &tr, err)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label names (-want, +got):\n%s", diff)
+		}
+	}
+	assertLabelValues := func(tr TimeRange, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte("label"), []byte("value_.*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, "label", []*TagFilters{tfs}, tr, 1e9, 1e9)
+		if err != nil {
+			t.Fatalf("SearchLabelValues(%v, %v) failed unexpectedly: %s", tfs, tr, err)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label values (-want, +got):\n%s", diff)
+		}
+	}
+	assertData := func(tr TimeRange, want []MetricRow) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add(nil, []byte("metric_.*"), false, true); err != nil {
+			t.Fatalf("TagFilters.Add() failed unexpectedly: %v", err)
+		}
+		if err := testAssertSearchResult(s, tr, tfs, want); err != nil {
+			t.Fatalf("Search(%v, %v) failed unexpectedly: %v", tfs, tr, err)
 		}
 	}
 
-	t.Run("disablePerDayIndex=false", func(t *testing.T) {
-		f(t, false)
-	})
-	t.Run("disablePerDayIndex=true", func(t *testing.T) {
-		f(t, true)
-	})
-}
+	var tr TimeRange
 
-func TestStorageAddRows_currHourMetricIDs(t *testing.T) {
-	defer testRemoveAll(t)
+	// Empty time range.
+	// Expect empty search results
+	tr = TimeRange{}
+	assertMetricNames(tr, nil)
+	assertLabelNames(tr, []string{})
+	assertLabelValues(tr, []string{})
+	assertData(tr, nil)
 
-	f := func(t *testing.T, disablePerDayIndex bool) {
-		t.Helper()
-
-		s := MustOpenStorage(t.Name(), OpenOptions{
-			DisablePerDayIndex: disablePerDayIndex,
-		})
-		defer s.MustClose()
-
-		now := time.Now().UTC()
-		currHourTR := TimeRange{
-			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC).UnixMilli(),
-			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 59, 59, 999_999_999, time.UTC).UnixMilli(),
-		}
-		currHour := uint64(currHourTR.MinTimestamp / 1000 / 3600)
-		prevHourTR := TimeRange{
-			MinTimestamp: currHourTR.MinTimestamp - 3600*1000,
-			MaxTimestamp: currHourTR.MaxTimestamp - 3600*1000,
-		}
-		rng := rand.New(rand.NewSource(1))
-
-		// Test current hour metricIDs population when data ingestion takes the
-		// slow path. The database is empty, therefore the index and the
-		// tsidCache contain no metricIDs, therefore the data ingestion will
-		// take slow path.
-
-		mrs := testGenerateMetricRowsWithPrefix(rng, 1000, "slow_path", currHourTR)
-		s.AddRows(mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.updateCurrHourMetricIDs(currHour)
-		if got, want := s.currHourMetricIDs.Load().m.Len(), 1000; got != want {
-			t.Errorf("[slow path] unexpected current hour metric ID count: got %d, want %d", got, want)
-		}
-
-		// Test current hour metricIDs population when data ingestion takes the
-		// fast path (when the metricIDs are found in the tsidCache)
-
-		// First insert samples to populate the tsidCache. The samples belong to
-		// the previous hour, therefore the metricIDs won't be added to
-		// currHourMetricIDs.
-		mrs = testGenerateMetricRowsWithPrefix(rng, 1000, "fast_path", prevHourTR)
-		s.AddRows(mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.updateCurrHourMetricIDs(currHour)
-		if got, want := s.currHourMetricIDs.Load().m.Len(), 1000; got != want {
-			t.Errorf("[fast path] unexpected current hour metric ID count after ingesting samples for previous hour: got %d, want %d", got, want)
-		}
-
-		// Now ingest the same metrics. This time the metricIDs will be found in
-		// tsidCache so the ingestion will take the fast path.
-		mrs = testGenerateMetricRowsWithPrefix(rng, 1000, "fast_path", currHourTR)
-		s.AddRows(mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.updateCurrHourMetricIDs(currHour)
-		if got, want := s.currHourMetricIDs.Load().m.Len(), 2000; got != want {
-			t.Errorf("[fast path] unexpected current hour metric ID count: got %d, want %d", got, want)
-		}
-
-		// Test current hour metricIDs population when data ingestion takes the
-		// slower path (when the metricIDs are not found in the tsidCache but
-		// found in the index)
-
-		// First insert samples to populate the index. The samples belong to
-		// the previous hour, therefore the metricIDs won't be added to
-		// currHourMetricIDs.
-		mrs = testGenerateMetricRowsWithPrefix(rng, 1000, "slower_path", prevHourTR)
-		s.AddRows(mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.updateCurrHourMetricIDs(currHour)
-		if got, want := s.currHourMetricIDs.Load().m.Len(), 2000; got != want {
-			t.Errorf("[slower path] unexpected current hour metric ID count after ingesting samples for previous hour: got %d, want %d", got, want)
-		}
-		// Inserted samples were also added to the tsidCache. Drop it to
-		// enforce the fallback to index search.
-		s.resetAndSaveTSIDCache()
-
-		// Now ingest the same metrics. This time the metricIDs will be searched
-		// and found in index so the ingestion will take the slower path.
-		mrs = testGenerateMetricRowsWithPrefix(rng, 1000, "slower_path", currHourTR)
-		s.AddRows(mrs, defaultPrecisionBits)
-		s.DebugFlush()
-		s.updateCurrHourMetricIDs(currHour)
-		if got, want := s.currHourMetricIDs.Load().m.Len(), 3000; got != want {
-			t.Errorf("[slower path] unexpected current hour metric ID count: got %d, want %d", got, want)
-		}
+	// First day time range.
+	// Expect empty search results
+	tr = TimeRange{
+		MinTimestamp: 0,
+		MaxTimestamp: msecPerDay - 1,
 	}
+	assertMetricNames(tr, nil)
+	assertLabelNames(tr, []string{})
+	assertLabelValues(tr, []string{})
+	assertData(tr, nil)
 
-	t.Run("disablePerDayIndex=false", func(t *testing.T) {
-		f(t, false)
-	})
-	t.Run("disablePerDayIndex=true", func(t *testing.T) {
-		f(t, true)
-	})
+	// Second day time range.
+	tr = TimeRange{
+		MinTimestamp: msecPerDay,
+		MaxTimestamp: 2*msecPerDay - 1,
+	}
+	if disablePerDayIndex {
+		// Expect index search results for all days if per-day index is
+		// disabled.
+		assertMetricNames(tr, metricNamesAll)
+		assertLabelNames(tr, labelNamesAll)
+		assertLabelValues(tr, labelValuesAll)
+	} else {
+		// Expect index search results on second day only if per-day index is
+		// enabled.
+		assertMetricNames(tr, []string{"metric_01"})
+		assertLabelNames(tr, []string{"__name__", "label", "label_01"})
+		assertLabelValues(tr, []string{"value_01"})
+	}
+	assertData(tr, mrs[1:2])
+
+	// First two days time range.
+	// Expect results on second day only.
+	tr = TimeRange{
+		MinTimestamp: 0,
+		MaxTimestamp: 2*msecPerDay - 1,
+	}
+	if disablePerDayIndex {
+		// Expect index search results for all days if per-day index is
+		// disabled.
+		assertMetricNames(tr, metricNamesAll)
+		assertLabelNames(tr, labelNamesAll)
+		assertLabelValues(tr, labelValuesAll)
+	} else {
+		// Expect index search results on second day only if per-day index is
+		// enabled.
+		assertMetricNames(tr, []string{"metric_01"})
+		assertLabelNames(tr, []string{"__name__", "label", "label_01"})
+		assertLabelValues(tr, []string{"value_01"})
+	}
+	assertData(tr, mrs[1:2])
 }
 
 // testSearchMetricIDs returns metricIDs for the given tfss and tr.
 //
-// The returned metricIDs are sorted. The function panics in in case of error.
+// The returned metricIDs are sorted. The function panics in case of error.
 // The function is not a part of Storage because it is currently used in unit
 // tests only.
-func testSearchMetricIDs(s *Storage, tfss []*TagFilters, tr TimeRange, maxMetrics int, deadline uint64) []uint64 {
+func testSearchMetricIDs(ctx context.Context, s *Storage, tfss []*TagFilters, tr TimeRange, maxMetrics int) []uint64 {
 	search := func(qt *querytracer.Tracer, idb *indexDB, tr TimeRange) (*uint64set.Set, error) {
-		return idb.searchMetricIDs(qt, tfss, tr, maxMetrics, deadline)
+		return idb.searchMetricIDs(ctx, qt, tfss, tr, maxMetrics)
 	}
 	merge := func(data []*uint64set.Set) *uint64set.Set {
 		all := &uint64set.Set{}
@@ -3468,17 +3580,17 @@ func testCountAllMetricIDs(s *Storage, tr TimeRange) int {
 	if err := tfsAll.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 		panic(fmt.Sprintf("unexpected error in TagFilters.Add: %v", err))
 	}
-	ids := testSearchMetricIDs(s, []*TagFilters{tfsAll}, tr, 1e9, noDeadline)
+	ids := testSearchMetricIDs(noDeadlineContext, s, []*TagFilters{tfsAll}, tr, 1e9)
 	return len(ids)
 }
 
-func TestStorageRegisterMetricNamesForVariousDataPatternsConcurrently(t *testing.T) {
+func TestStorageRegisterMetricNamesVariousDataPatterns(t *testing.T) {
 	testStorageVariousDataPatternsConcurrently(t, true, func(s *Storage, mrs []MetricRow) {
 		s.RegisterMetricNames(nil, mrs)
 	})
 }
 
-func TestStorageAddRowsForVariousDataPatternsConcurrently(t *testing.T) {
+func TestStorageAddRowsVariousDataPatterns(t *testing.T) {
 	testStorageVariousDataPatternsConcurrently(t, false, func(s *Storage, mrs []MetricRow) {
 		s.AddRows(mrs, defaultPrecisionBits)
 	})
@@ -3495,27 +3607,18 @@ func testStorageVariousDataPatternsConcurrently(t *testing.T, registerOnly bool,
 
 	const concurrency = 4
 
-	disablePerDayIndex := false
-	t.Run("perDayIndexes/serial", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, 1, false)
-	})
-	t.Run("perDayIndexes/concurrentRows", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, true)
-	})
-	t.Run("perDayIndexes/concurrentBatches", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, false)
-	})
-
-	disablePerDayIndex = true
-	t.Run("noPerDayIndexes/serial", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, 1, false)
-	})
-	t.Run("noPerDayIndexes/concurrentRows", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, true)
-	})
-	t.Run("noPerDayIndexes/concurrentBatches", func(t *testing.T) {
-		testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, false)
-	})
+	for _, disablePerDayIndex := range []bool{false, true} {
+		prefix := fmt.Sprintf("disablePerDayIndex=%t", disablePerDayIndex)
+		t.Run(prefix+"/serial", func(t *testing.T) {
+			testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, 1, false)
+		})
+		t.Run(prefix+"/concurrentRows", func(t *testing.T) {
+			testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, true)
+		})
+		t.Run(prefix+"/concurrentBatches", func(t *testing.T) {
+			testStorageVariousDataPatterns(t, disablePerDayIndex, registerOnly, op, concurrency, false)
+		})
+	}
 }
 
 // testStorageVariousDataPatterns tests the ingestion of different combinations
@@ -3536,15 +3639,8 @@ func testStorageVariousDataPatterns(t *testing.T, disablePerDayIndex, registerOn
 			sameBatchDates:       sameBatchDates,
 			sameRowDates:         sameRowDates,
 		})
-		// The TestStorageAddRowsForVariousDataPatternsConcurrently/perDayIndexes/serial/sameBatchMetrics/sameRowMetrics/sameBatchDates/diffRowDates
-		// test fails once the indexDB is rotated. This happens reliably when the number
-		// of CPUs is 1. See: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/8654.
-		//
-		// With the higher number of CPUs this failure is very rare.
-		// Temporarily relax the strict equality requirement for got and want
-		// data until this fixed. It is known why the test is failing but the
-		// fix may be non-trivial, See: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/8948
-		strict := concurrency == 1 && runtime.NumCPU() > 1
+
+		strict := concurrency == 1
 		rowsAddedTotal := wantCounts.metrics.RowsAddedTotal
 
 		s := MustOpenStorage(t.Name(), OpenOptions{
@@ -3555,9 +3651,6 @@ func testStorageVariousDataPatterns(t *testing.T, disablePerDayIndex, registerOn
 		s.DebugFlush()
 		assertCounts(t, s, wantCounts, strict)
 
-		// TODO(rtm0): Add a case when a metricID is present in TSID cache but
-		// not in partition idb.
-
 		// Empty the tsidCache to test the case when tsid is retrieved from the
 		// index.
 		s.resetAndSaveTSIDCache()
@@ -3565,9 +3658,6 @@ func testStorageVariousDataPatterns(t *testing.T, disablePerDayIndex, registerOn
 		s.DebugFlush()
 		wantCounts.metrics.RowsAddedTotal += rowsAddedTotal
 		assertCounts(t, s, wantCounts, strict)
-
-		// TODO(rtm0): Add a case when a metricID is present in legacy IDB but
-		// not in partition idb.
 
 		s.MustClose()
 	}
@@ -3701,13 +3791,11 @@ func testDoConcurrently(s *Storage, op func(s *Storage, mrs []MetricRow), concur
 	var wg sync.WaitGroup
 	mrsCh := make(chan []MetricRow)
 	for range concurrency {
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			for mrs := range mrsCh {
 				op(s, mrs)
 			}
-			wg.Done()
-		}()
+		})
 	}
 
 	n := 1
@@ -3720,10 +3808,7 @@ func testDoConcurrently(s *Storage, op func(s *Storage, mrs []MetricRow), concur
 			step = 1
 		}
 		for begin := 0; begin < len(batch); begin += step {
-			limit := begin + step
-			if limit > len(batch) {
-				limit = len(batch)
-			}
+			limit := min(begin+step, len(batch))
 			mrsCh <- batch[begin:limit]
 		}
 	}
@@ -3782,19 +3867,19 @@ func assertCounts(t *testing.T, s *Storage, want *counts, strict bool) {
 	}
 
 	for date, wantStatus := range want.dateTSDBStatuses {
-		dt := time.UnixMilli(int64(date) * msecPerDay).UTC()
-		gotStatus, err := s.GetTSDBStatus(nil, nil, date, "", 10, 1e6, noDeadline)
+		dateStr := dateToString(date)
+		gotStatus, err := s.GetTSDBStatus(noDeadlineContext, nil, nil, date, "", 10, 1e6)
 		if err != nil {
-			t.Fatalf("GetTSDBStatus(%v) failed unexpectedly: %v", dt, err)
+			t.Fatalf("GetTSDBStatus(%s) failed unexpectedly: %v", dateStr, err)
 		}
 		got, want := gotStatus.TotalSeries, wantStatus.TotalSeries
 		if strict {
 			if got != want {
-				t.Errorf("%v: unexpected TSDBStatus.TotalSeries: got %d, want %d", dt, got, want)
+				t.Errorf("%s: unexpected TSDBStatus.TotalSeries: got %d, want %d", dateStr, got, want)
 			}
 		} else {
 			if got < want {
-				t.Errorf("%v: unexpected TSDBStatus.TotalSeries: got %d, want >= %d", dt, got, want)
+				t.Errorf("%s: unexpected TSDBStatus.TotalSeries: got %d, want >= %d", dateStr, got, want)
 			}
 		}
 	}
@@ -3945,7 +4030,7 @@ func TestStorageMetricTracker(t *testing.T) {
 	}
 
 	// check stats for metrics with 0 requests count
-	mus := s.GetMetricNamesStats(nil, 10_000, 0, "")
+	mus := s.GetMetricNamesStats(noDeadlineContext, nil, 10_000, 0, "")
 	if len(mus.Records) != int(numRows) {
 		t.Fatalf("unexpected Stats records count=%d, want %d records", len(mus.Records), numRows)
 	}
@@ -3956,16 +4041,16 @@ func TestStorageMetricTracker(t *testing.T) {
 		t.Fatalf("unexpected error at tfs add: %s", err)
 	}
 
-	sr.Init(nil, s, []*TagFilters{tfs}, tr, 1e5, noDeadline)
-	for sr.NextMetricBlock() {
+	sr.Init(noDeadlineContext, nil, s, []*TagFilters{tfs}, tr, 1e5)
+	for sr.NextMetricBlock(noDeadlineContext) {
 	}
 	sr.MustClose()
 
-	mus = s.GetMetricNamesStats(nil, 10_000, 0, "")
+	mus = s.GetMetricNamesStats(noDeadlineContext, nil, 10_000, 0, "")
 	if len(mus.Records) != 0 {
 		t.Fatalf("unexpected Stats records count=%d; want 0 records", len(mus.Records))
 	}
-	mus = s.GetMetricNamesStats(nil, 10_000, 1, "")
+	mus = s.GetMetricNamesStats(noDeadlineContext, nil, 10_000, 1, "")
 	if len(mus.Records) != int(numRows) {
 		t.Fatalf("unexpected Stats records count=%d, want %d records", len(mus.Records), numRows)
 	}
@@ -3988,7 +4073,7 @@ func TestStorageSearchTagValueSuffixes_maxTagValueSuffixes(t *testing.T) {
 	s.DebugFlush()
 
 	assertSuffixCount := func(maxTagValueSuffixes, want int) {
-		suffixes, err := s.SearchTagValueSuffixes(nil, tr, "", "metric.", '.', maxTagValueSuffixes, noDeadline)
+		suffixes, err := s.SearchTagValueSuffixes(noDeadlineContext, nil, tr, "", "metric.", '.', maxTagValueSuffixes)
 		if err != nil {
 			t.Fatalf("SearchTagValueSuffixes() failed unexpectedly: %v", err)
 		}
@@ -4081,9 +4166,401 @@ func TestStorageMetrics_IndexDBBlockCaches(t *testing.T) {
 	if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
 		t.Fatalf("unexpected error in TagFilters.Add: %v", err)
 	}
-	_, err := s.SearchMetricNames(nil, []*TagFilters{tfs}, tr, 1e9, noDeadline)
+	_, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
 	if err != nil {
 		t.Fatalf("SearchMetricNames() failed unexpectedly: %v", err)
 	}
 	assertMetrics(s)
+}
+
+// TestStorage_futureTimestamps checks that samples with future timestamps can
+// be ingested, searched, and deleted.
+func TestStorage_futureTimestamps(t *testing.T) {
+	defer testRemoveAll(t)
+
+	type want struct {
+		mrs         []MetricRow
+		metricNames []string
+		labelNames  []string
+		labelValues []string
+	}
+
+	const numMetrics = 1000
+	genData := func(prefix string, tr TimeRange) want {
+		mrs := make([]MetricRow, numMetrics)
+		metricNames := make([]string, numMetrics)
+		labelNames := make([]string, numMetrics)
+		labelValues := make([]string, numMetrics)
+		step := (tr.MaxTimestamp - tr.MinTimestamp) / numMetrics
+		for i := range numMetrics {
+			metricName := fmt.Sprintf("metric_%s_%04d", prefix, i)
+			labelName := fmt.Sprintf("label_%s_%04d", prefix, i)
+			labelValue := fmt.Sprintf("value_%s_%04d", prefix, i)
+			mn := MetricName{
+				MetricGroup: []byte(metricName),
+				Tags: []Tag{
+					{Key: []byte(labelName), Value: []byte("value")},
+					{Key: []byte("label"), Value: []byte(labelValue)},
+				},
+			}
+			mrs[i].MetricNameRaw = mn.marshalRaw(nil)
+			mrs[i].Timestamp = tr.MinTimestamp + int64(i)*step
+			mrs[i].Value = float64(i)
+			metricNames[i] = metricName
+			labelNames[i] = labelName
+			labelValues[i] = labelValue
+		}
+		labelNames = append(labelNames, "__name__", "label")
+		return want{mrs, metricNames, labelNames, labelValues}
+	}
+
+	assertMetricNames := func(t *testing.T, s *Storage, tr TimeRange, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
+		if err != nil {
+			t.Fatalf("SearchMetricNames() failed unexpectedly: %v", err)
+		}
+		for i, name := range got {
+			var mn MetricName
+			if err := mn.UnmarshalString(name); err != nil {
+				t.Fatalf("Could not unmarshal metric name %q: %v", name, err)
+			}
+			got[i] = string(mn.MetricGroup)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected metric names (-want, +got):\n%s", diff)
+		}
+	}
+	assertLabelNames := func(t *testing.T, s *Storage, tr TimeRange, want []string) {
+		t.Helper()
+		got, err := s.SearchLabelNames(noDeadlineContext, nil, nil, tr, 1e9, 1e9)
+		if err != nil {
+			t.Fatalf("SearchLabelNames() failed unexpectedly: %s", err)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label names (-want, +got):\n%s", diff)
+		}
+	}
+	assertLabelValues := func(t *testing.T, s *Storage, tr TimeRange, want []string) {
+		t.Helper()
+		got, err := s.SearchLabelValues(noDeadlineContext, nil, "label", nil, tr, 1e9, 1e9)
+		if err != nil {
+			t.Fatalf("SearchLabelValues() failed unexpectedly: %s", err)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected label values (-want, +got):\n%s", diff)
+		}
+	}
+	assertData := func(t *testing.T, s *Storage, tr TimeRange, want []MetricRow) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add(nil, []byte(".*"), false, true); err != nil {
+			t.Fatalf("TagFilters.Add() failed unexpectedly: %v", err)
+		}
+		if err := testAssertSearchResult(s, tr, tfs, want); err != nil {
+			t.Fatalf("search failed unexpectedly: %v", err)
+		}
+	}
+	deleteAllSeries := func(t *testing.T, s *Storage) {
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		if _, err := s.DeleteSeries(noDeadlineContext, nil, []*TagFilters{tfs}, 1e9); err != nil {
+			t.Fatalf("DeleteSeries() failed unexpectedly: %s", err)
+		}
+	}
+
+	concatUniq := func(s1, s2 []string) []string {
+		var s []string
+		seen := make(map[string]bool)
+		for _, v := range slices.Concat(s1, s2) {
+			if !seen[v] {
+				s = append(s, v)
+				seen[v] = true
+			}
+		}
+		return s
+	}
+
+	futureRetention := time.Duration(math.MaxInt64)
+
+	f := func(t *testing.T, tr TimeRange) {
+		want := genData("batch1", tr)
+
+		s := MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: futureRetention,
+		})
+		s.AddRows(want.mrs, defaultPrecisionBits)
+		s.DebugFlush()
+		assertMetricNames(t, s, tr, want.metricNames)
+		assertLabelNames(t, s, tr, want.labelNames)
+		assertLabelValues(t, s, tr, want.labelValues)
+		assertData(t, s, tr, want.mrs)
+
+		// Reopen storage.
+		s.MustClose()
+		s = MustOpenStorage(t.Name(), OpenOptions{
+			FutureRetention: futureRetention,
+		})
+		assertMetricNames(t, s, tr, want.metricNames)
+		assertLabelNames(t, s, tr, want.labelNames)
+		assertLabelValues(t, s, tr, want.labelValues)
+		assertData(t, s, tr, want.mrs)
+
+		// Insert more data and force background merge tasks.
+		want2 := genData("batch2", tr)
+		s.AddRows(want2.mrs, defaultPrecisionBits)
+		s.DebugFlush()
+		if err := s.ForceMergePartitions(""); err != nil {
+			t.Fatalf("ForceMergePartitions() failed unexpectedly: %s", err)
+		}
+		assertMetricNames(t, s, tr, slices.Concat(want.metricNames, want2.metricNames))
+		assertLabelNames(t, s, tr, concatUniq(want.labelNames, want2.labelNames))
+		assertLabelValues(t, s, tr, slices.Concat(want.labelValues, want2.labelValues))
+		assertData(t, s, tr, slices.Concat(want.mrs, want2.mrs))
+
+		// Delete all series.
+		deleteAllSeries(t, s)
+		assertMetricNames(t, s, tr, []string{})
+		assertLabelNames(t, s, tr, []string{})
+		assertLabelValues(t, s, tr, []string{})
+		assertData(t, s, tr, nil)
+
+		s.MustClose()
+	}
+
+	t.Run("future-1h", func(t *testing.T) {
+		now := time.Now().UTC()
+		f(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour()+1, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day(), now.Hour()+2, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+
+	t.Run("future-1d", func(t *testing.T) {
+		now := time.Now().UTC()
+		f(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month(), now.Day()+1, 1, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month(), now.Day()+2, 1, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+
+	t.Run("future-1m", func(t *testing.T) {
+		now := time.Now().UTC()
+		f(t, TimeRange{
+			MinTimestamp: time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year(), now.Month()+2, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+
+	t.Run("future-1y", func(t *testing.T) {
+		now := time.Now().UTC()
+		f(t, TimeRange{
+			MinTimestamp: time.Date(now.Year()+1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year()+2, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+
+	t.Run("future-10y", func(t *testing.T) {
+		now := time.Now().UTC()
+		f(t, TimeRange{
+			MinTimestamp: time.Date(now.Year()+1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			MaxTimestamp: time.Date(now.Year()+11, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+		})
+	})
+
+	t.Run("future-limit", func(t *testing.T) {
+		maxTime := time.UnixMilli(maxUnixMilli).UTC()
+		f(t, TimeRange{
+			MinTimestamp: maxTime.Add(-24 * time.Hour).UnixMilli(),
+			MaxTimestamp: maxTime.UnixMilli(),
+		})
+	})
+}
+
+// TestStorageAddFlushSearchMetricNamesConcurrently verifies that concurrent
+// goroutines can read their own writes.
+//
+// This test focuses on reading the index. For reading the data see
+// TestStorageAddFlushSearchDataConcurrently in search_test.go.
+func TestStorageAddFlushSearchMetricNamesConcurrently(t *testing.T) {
+	defer testRemoveAll(t)
+
+	s := MustOpenStorage(t.Name(), OpenOptions{})
+	defer s.MustClose()
+
+	const numMetrics = 100
+	f := func(workerID int, tr TimeRange) error {
+		mrs := make([]MetricRow, numMetrics)
+		want := make([]string, numMetrics)
+		step := (tr.MaxTimestamp - tr.MinTimestamp) / int64(numMetrics)
+		for i := range numMetrics {
+			timestamp := tr.MinTimestamp + int64(i)*step
+			name := fmt.Sprintf("metric_%04d_%d", workerID, timestamp)
+			want[i] = name
+			mn := MetricName{MetricGroup: []byte(name)}
+			mrs[i].MetricNameRaw = mn.marshalRaw(nil)
+			mrs[i].Timestamp = timestamp
+		}
+
+		s.AddRows(mrs, defaultPrecisionBits)
+		s.DebugFlush()
+
+		tfs := NewTagFilters()
+		re := fmt.Sprintf(`metric_%04d.*`, workerID)
+		if err := tfs.Add(nil, []byte(re), false, true); err != nil {
+			return fmt.Errorf("tfs.Add(%q) failed unexpectedly: %w", re, err)
+		}
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
+		if err != nil {
+			return fmt.Errorf("SearchMetricNames(%v) failed unexpectedly: %w", tfs, err)
+		}
+		for i, name := range got {
+			var mn MetricName
+			if err := mn.UnmarshalString(name); err != nil {
+				return fmt.Errorf("Could not unmarshal metric name %q: %w", name, err)
+			}
+			got[i] = string(mn.MetricGroup)
+		}
+		slices.Sort(got)
+
+		if diff := cmp.Diff(want, got); diff != "" {
+			return fmt.Errorf("unexpected metric names (-want, +got):\n%s", diff)
+		}
+		return nil
+	}
+
+	const concurrency = 20
+	var wg sync.WaitGroup
+	errs := make([]error, concurrency)
+	for workerID := range concurrency {
+		wg.Go(func() {
+			for m := time.Month(1); m <= 12; m++ {
+				tr := TimeRange{
+					MinTimestamp: time.Date(2025, m, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+					MaxTimestamp: time.Date(2025, m+1, 0, 0, 0, 0, 0, time.UTC).UnixMilli() - 1,
+				}
+				err := f(workerID, tr)
+				if err != nil {
+					errs[workerID] = fmt.Errorf("worker %d failed on tr=%v: %w", workerID, &tr, err)
+					break
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			t.Errorf("%s", err)
+		}
+	}
+}
+
+func TestStorageSwitchingBetweenGlobalAndPerDayIndexes(t *testing.T) {
+	defer testRemoveAll(t)
+
+	const numSeries = 100
+	nowMilli := time.Now().UnixMilli()
+	tr := TimeRange{
+		MinTimestamp: nowMilli - 3600*1000,
+		MaxTimestamp: nowMilli,
+	}
+
+	genMetricRows := func(prefix string) ([]MetricRow, []string) {
+		mrs := make([]MetricRow, numSeries)
+		mns := make([]string, numSeries)
+		for i := range numSeries {
+			name := fmt.Sprintf("%s_%04d", prefix, i)
+			labelName := fmt.Sprintf("label_%04d", i)
+			labelValue := fmt.Sprintf("value_%04d", i)
+			mn := MetricName{
+				MetricGroup: []byte(name),
+				Tags: []Tag{
+					{Key: []byte(labelName), Value: []byte("value")},
+					{Key: []byte("label"), Value: []byte(labelValue)},
+				},
+			}
+
+			mrs[i].MetricNameRaw = mn.marshalRaw(nil)
+			mrs[i].Timestamp = tr.MinTimestamp + rand.Int63n(tr.MaxTimestamp-tr.MinTimestamp)
+			mrs[i].Value = float64(i)
+
+			mn.sortTags()
+			mns[i] = string(mn.Marshal(nil))
+		}
+		return mrs, mns
+	}
+
+	assertAllMetricNames := func(s *Storage, want []string) {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
+			t.Fatalf("TagFilters.Add() failed unexpectedly: %s", err)
+		}
+		got, err := s.SearchMetricNames(noDeadlineContext, nil, []*TagFilters{tfs}, tr, 1e9)
+		if err != nil {
+			t.Fatalf("SearchMetricNames() failed unexpectedly: %s", err)
+		}
+
+		slices.Sort(want)
+		slices.Sort(got)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected metric names (-want, +got):\n%s", diff)
+		}
+	}
+
+	var s *Storage
+
+	// Start empty storage with per-day index enabled.
+	s = MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: false,
+	})
+	mrs1, mns1 := genMetricRows("m1")
+	s.AddRows(mrs1, 64)
+	s.DebugFlush()
+	assertAllMetricNames(s, mns1)
+
+	// Restart storage with per-day index disabled.
+	s.MustClose()
+	s = MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: true,
+	})
+	mrs2, mns2 := genMetricRows("m2")
+	s.AddRows(mrs2, 64)
+	s.DebugFlush()
+	assertAllMetricNames(s, mns2)
+
+	// Restart storage with per-day index enabled.
+	s.MustClose()
+	s = MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: false,
+	})
+	mrs3, mns3 := genMetricRows("m3")
+	s.AddRows(mrs3, 64)
+	s.DebugFlush()
+	assertAllMetricNames(s, slices.Concat(mns1, mns3))
+
+	// Restart storage with per-day index disabled.
+	s.MustClose()
+	s = MustOpenStorage(t.Name(), OpenOptions{
+		DisablePerDayIndex: true,
+	})
+	mrs4, mns4 := genMetricRows("m4")
+	s.AddRows(mrs4, 64)
+	s.DebugFlush()
+	assertAllMetricNames(s, slices.Concat(mns2, mns4))
+
+	s.MustClose()
 }

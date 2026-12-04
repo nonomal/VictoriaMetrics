@@ -21,6 +21,7 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/decimal"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/flagutil"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/ioutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/leveledbytebufferpool"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promauth"
@@ -45,6 +46,8 @@ var (
 	suppressScrapeErrorsDelay = flag.Duration("promscrape.suppressScrapeErrorsDelay", 0, "The delay for suppressing repeated scrape errors logging per each scrape targets. "+
 		"This may be used for reducing the number of log lines related to scrape errors. See also -promscrape.suppressScrapeErrors")
 	minResponseSizeForStreamParse = flagutil.NewBytes("promscrape.minResponseSizeForStreamParse", 1e6, "The minimum target response size for automatic switching to stream parsing mode, which can reduce memory usage. See https://docs.victoriametrics.com/victoriametrics/vmagent/#stream-parsing-mode")
+	maxParseErrorsPerScrape       = flag.Int("promscrape.maxParseErrorsPerScrape", 20, "The maximum number of parse errors to log per each scrape of a target. "+
+		"The number of suppressed parse errors is logged after the scrape. Zero or negative value disables the limit. See also -promscrape.suppressScrapeErrors")
 )
 
 // ScrapeWork represents a unit of work for scraping Prometheus metrics.
@@ -87,7 +90,7 @@ type ScrapeWork struct {
 	// These labels are needed for relabeling troubleshooting at /targets page.
 	//
 	// OriginalLabels are sorted by name.
-	OriginalLabels *promutil.Labels
+	OriginalLabels *compressedLabels
 
 	// Labels to add to the scraped metrics.
 	//
@@ -156,6 +159,9 @@ type ScrapeWork struct {
 	// The Tenant Info
 	AuthToken *auth.Token
 
+	// Optional path to Unix domain socket for scraping metrics over Unix domain socket.
+	UnixSocket string
+
 	// The original 'job_name'
 	jobNameOriginal string
 }
@@ -173,12 +179,12 @@ func (sw *ScrapeWork) key() string {
 	// Do not take into account OriginalLabels, since they can be changed with relabeling.
 	// Do not take into account RelabelConfigs, since it is already applied to Labels.
 	// Take into account JobNameOriginal in order to capture the case when the original job_name is changed via relabeling.
-	key := fmt.Sprintf("JobNameOriginal=%s, ScrapeURL=%s, ScrapeInterval=%s, ScrapeTimeout=%s, HonorLabels=%v, "+
+	key := fmt.Sprintf("JobNameOriginal=%s, ScrapeURL=%s, UnixSocket=%s, ScrapeInterval=%s, ScrapeTimeout=%s, HonorLabels=%v, "+
 		"HonorTimestamps=%v, DenyRedirects=%v, Labels=%s, ExternalLabels=%s, MaxScrapeSize=%d, "+
 		"ProxyURL=%s, ProxyAuthConfig=%s, AuthConfig=%s, MetricRelabelConfigs=%q, "+
 		"SampleLimit=%d, DisableCompression=%v, DisableKeepAlive=%v, StreamParse=%v, "+
 		"ScrapeAlignInterval=%s, ScrapeOffset=%s, SeriesLimit=%d, LabelLimit=%d, NoStaleMarkers=%v",
-		sw.jobNameOriginal, sw.ScrapeURL, sw.ScrapeInterval, sw.ScrapeTimeout, sw.HonorLabels,
+		sw.jobNameOriginal, sw.ScrapeURL, sw.UnixSocket, sw.ScrapeInterval, sw.ScrapeTimeout, sw.HonorLabels,
 		sw.HonorTimestamps, sw.DenyRedirects, sw.Labels.String(), sw.ExternalLabels.String(), sw.MaxScrapeSize,
 		sw.ProxyURL.String(), sw.ProxyAuthConfig.String(), sw.AuthConfig.String(), sw.MetricRelabelConfigs.String(),
 		sw.SampleLimit, sw.DisableCompression, sw.DisableKeepAlive, sw.StreamParse,
@@ -243,6 +249,14 @@ type scrapeWork struct {
 
 	// successRequestsCount is the number of success requests during the last suppressScrapeErrorsDelay
 	successRequestsCount int
+
+	// lastScrapeSuccess indicates whether last scrape is success or not.
+	lastScrapeSuccess bool
+
+	// parseErrorsCount is the number of parse errors seen during the current scrape.
+	// It is reset at the beginning of every scrape and may be updated concurrently in stream parsing mode.
+	// See -promscrape.maxParseErrorsPerScrape
+	parseErrorsCount atomic.Int64
 }
 
 // loadLastScrape appends last scrape response to dst and returns the result.
@@ -310,6 +324,7 @@ func (sw *scrapeWork) run(stopCh <-chan struct{}, globalStopCh <-chan struct{}) 
 	timer := timerpool.Get(time.Duration(randSleep))
 	var timestamp int64
 	var ticker *time.Ticker
+	var prevTick time.Time
 	select {
 	case <-stopCh:
 		timerpool.Put(timer)
@@ -317,7 +332,8 @@ func (sw *scrapeWork) run(stopCh <-chan struct{}, globalStopCh <-chan struct{}) 
 	case <-timer.C:
 		timerpool.Put(timer)
 		ticker = time.NewTicker(scrapeInterval)
-		timestamp = time.Now().UnixMilli()
+		prevTick = time.Now()
+		timestamp = prevTick.UnixMilli()
 		sw.scrapeAndLogError(timestamp, timestamp)
 	}
 	defer ticker.Stop()
@@ -355,6 +371,11 @@ func (sw *scrapeWork) run(stopCh <-chan struct{}, globalStopCh <-chan struct{}) 
 			}
 			return
 		case tt := <-ticker.C:
+			elapsedIntervals := int64(math.Round(float64(tt.Sub(prevTick)) / float64(scrapeInterval)))
+			if elapsedIntervals > 1 {
+				scrapesMissed.AddInt64(elapsedIntervals - 1)
+			}
+			prevTick = tt
 			t := tt.UnixMilli()
 			if d := math.Abs(float64(t - timestamp)); d > 0 && d/float64(scrapeInterval.Milliseconds()) > 0.1 {
 				// Too big jitter. Adjust timestamp
@@ -373,10 +394,33 @@ func (sw *scrapeWork) logError(s string) {
 	}
 }
 
+// logParseError logs s unless -promscrape.maxParseErrorsPerScrape parse errors were already logged during the current scrape.
+//
+// It may be called concurrently in stream parsing mode.
+func (sw *scrapeWork) logParseError(s string) {
+	if *suppressScrapeErrors {
+		return
+	}
+
+	n := sw.parseErrorsCount.Add(1)
+	if *maxParseErrorsPerScrape > 0 && n > int64(*maxParseErrorsPerScrape) {
+		return
+	}
+	logger.ErrorfSkipframes(1, "error when scraping %q from job %q with labels %s: %s; "+
+		"see how to limit or disable these errors at https://docs.victoriametrics.com/victoriametrics/vmagent/#troubleshooting",
+		sw.Config.ScrapeURL, sw.Config.Job(), sw.Config.Labels.String(), s)
+}
+
 func (sw *scrapeWork) scrapeAndLogError(scrapeTimestamp, realTimestamp int64) {
 	err := sw.scrapeInternal(scrapeTimestamp, realTimestamp)
 	if *suppressScrapeErrors {
 		return
+	}
+	if *maxParseErrorsPerScrape > 0 {
+		if n := sw.parseErrorsCount.Load() - int64(*maxParseErrorsPerScrape); n > 0 {
+			logger.Warnf("suppressed %d parse errors when scraping %q from job %q with labels %s after logging -promscrape.maxParseErrorsPerScrape=%d errors",
+				n, sw.Config.ScrapeURL, sw.Config.Job(), sw.Config.Labels.String(), *maxParseErrorsPerScrape)
+		}
 	}
 	if err == nil {
 		sw.successRequestsCount++
@@ -406,6 +450,7 @@ var (
 	scrapesSkippedBySampleLimit = metrics.NewCounter("vm_promscrape_scrapes_skipped_by_sample_limit_total")
 	scrapesSkippedByLabelLimit  = metrics.NewCounter("vm_promscrape_scrapes_skipped_by_label_limit_total")
 	scrapesFailed               = metrics.NewCounter("vm_promscrape_scrapes_failed_total")
+	scrapesMissed               = metrics.NewCounter("vm_promscrape_scrapes_missed_total")
 	pushDataDuration            = metrics.NewHistogram("vm_promscrape_push_data_duration_seconds")
 )
 
@@ -430,11 +475,13 @@ func (sw *scrapeWork) getTargetResponse() ([]byte, error) {
 	}
 
 	var bb bytesutil.ByteBuffer
-	err = readFromBuffer(&bb, cb, isGzipped)
+	err = sw.readFromBuffer(&bb, cb, isGzipped)
 	return bb.B, err
 }
 
 func (sw *scrapeWork) scrapeInternal(scrapeTimestamp, realTimestamp int64) error {
+	sw.parseErrorsCount.Store(0)
+
 	// Read the whole scrape response into cb.
 	// It is OK to do this for stream parsing mode, since the most of RAM
 	// is occupied during parsing of the read response body below.
@@ -458,7 +505,7 @@ func (sw *scrapeWork) scrapeInternal(scrapeTimestamp, realTimestamp int64) error
 	// the parsed results to remote storage.
 	body := leveledbytebufferpool.Get(sw.prevBodyLen)
 	if err == nil {
-		err = readFromBuffer(body, cb, isGzipped)
+		err = sw.readFromBuffer(body, cb, isGzipped)
 	}
 	chunkedbuffer.Put(cb)
 
@@ -487,20 +534,32 @@ func (sw *scrapeWork) scrapeInternal(scrapeTimestamp, realTimestamp int64) error
 
 var processScrapedDataConcurrencyLimitCh = make(chan struct{}, cgroup.AvailableCPUs())
 
-func readFromBuffer(dst *bytesutil.ByteBuffer, src *chunkedbuffer.Buffer, isGzipped bool) error {
+func (sw *scrapeWork) readFromBuffer(dst *bytesutil.ByteBuffer, src *chunkedbuffer.Buffer, isGzipped bool) error {
 	if !isGzipped {
 		src.MustWriteTo(dst)
 		return nil
 	}
 
-	reader, err := protoparserutil.GetUncompressedReader(src.NewReader(), "gzip")
+	r := src.NewReader()
+	reader, err := protoparserutil.GetUncompressedReader(r, "gzip")
 	if err != nil {
-		return fmt.Errorf("cannot decompress response body: %w", err)
+		return fmt.Errorf("cannot decompress response body from %s: %w", sw.Config.ScrapeURL, err)
 	}
-	_, err = dst.ReadFrom(reader)
+
+	lr := ioutil.GetLimitedReader(reader, sw.Config.MaxScrapeSize+1)
+	_, err = dst.ReadFrom(lr)
+	ioutil.PutLimitedReader(lr)
+
 	protoparserutil.PutUncompressedReader(reader)
 	if err != nil {
-		return fmt.Errorf("cannot read gzipped response body: %w", err)
+		return fmt.Errorf("cannot read gzipped response body from %s: %w", sw.Config.ScrapeURL, err)
+	}
+
+	if int64(dst.Len()) > sw.Config.MaxScrapeSize {
+		maxScrapeSizeExceeded.Inc()
+		return fmt.Errorf("the uncompressed response from %q exceeds -promscrape.maxScrapeSize or max_scrape_size in the scrape config (%d bytes). "+
+			"Possible solutions are: reduce the response size for the target, increase -promscrape.maxScrapeSize command-line flag, "+
+			"increase max_scrape_size value in scrape config for the given target", sw.Config.ScrapeURL, sw.Config.MaxScrapeSize)
 	}
 	return nil
 }
@@ -517,14 +576,16 @@ func (sw *scrapeWork) processDataOneShot(scrapeTimestamp, realTimestamp int64, b
 	areIdenticalSeries := areIdenticalSeries(cfg, lastScrapeStr, bodyString)
 
 	wc := writeRequestCtxPool.Get(sw.prevLabelsLen)
+	lastScrapeSuccess := sw.lastScrapeSuccess
+
 	if err != nil {
 		up = 0
 		scrapesFailed.Inc()
 	} else {
 		if prommetadata.IsEnabled() {
-			wc.rows, wc.metadataRows = parser.UnmarshalWithMetadata(wc.rows, wc.metadataRows, bodyString, sw.logError)
+			wc.rows, wc.metadataRows = parser.UnmarshalWithMetadata(wc.rows, wc.metadataRows, bodyString, sw.logParseError)
 		} else {
-			wc.rows.UnmarshalWithErrLogger(bodyString, sw.logError)
+			wc.rows.UnmarshalWithErrLogger(bodyString, sw.logParseError)
 		}
 	}
 	samplesPostRelabeling := 0
@@ -558,6 +619,9 @@ func (sw *scrapeWork) processDataOneShot(scrapeTimestamp, realTimestamp int64, b
 
 	if up == 0 {
 		bodyString = ""
+		sw.lastScrapeSuccess = false
+	} else {
+		sw.lastScrapeSuccess = true
 	}
 	seriesAdded := 0
 	if !areIdenticalSeries {
@@ -587,10 +651,15 @@ func (sw *scrapeWork) processDataOneShot(scrapeTimestamp, realTimestamp int64, b
 	sw.prevLabelsLen = len(wc.labels)
 	writeRequestCtxPool.Put(wc)
 
-	if !areIdenticalSeries {
+	if !areIdenticalSeries && (lastScrapeSuccess || err == nil) {
 		// Send stale markers for disappeared metrics with the real scrape timestamp
 		// in order to guarantee that query doesn't return data after this time for the disappeared metrics.
 		sw.sendStaleSeries(lastScrapeStr, bodyString, realTimestamp, false)
+	}
+
+	if !areIdenticalSeries && err == nil {
+		// Only update last scrape result when the current scrape is successful.
+		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10653.
 		sw.storeLastScrape(bodyString)
 		sw.lastScrapeLen = len(bodyString)
 	}
@@ -607,6 +676,7 @@ func (sw *scrapeWork) processDataInStreamMode(scrapeTimestamp, realTimestamp int
 	var maxLabelsLen atomic.Int64
 
 	maxLabelsLen.Store(int64(sw.prevLabelsLen))
+	lastScrapeSuccess := sw.lastScrapeSuccess
 
 	bbLastScrape := leveledbytebufferpool.Get(sw.lastScrapeLen)
 	bbLastScrape.B = sw.loadLastScrape(bbLastScrape.B)
@@ -658,7 +728,7 @@ func (sw *scrapeWork) processDataInStreamMode(scrapeTimestamp, realTimestamp int
 
 		sw.pushData(&wc.writeRequest)
 		return nil
-	}, sw.logError)
+	}, sw.logParseError)
 
 	sw.prevLabelsLen = int(maxLabelsLen.Load())
 	scrapedSamples.Update(float64(samplesScraped.Load()))
@@ -669,6 +739,9 @@ func (sw *scrapeWork) processDataInStreamMode(scrapeTimestamp, realTimestamp int
 		up = 0
 		bodyString = ""
 		scrapesFailed.Inc()
+		sw.lastScrapeSuccess = false
+	} else {
+		sw.lastScrapeSuccess = true
 	}
 	seriesAdded := 0
 	if !areIdenticalSeries {
@@ -690,10 +763,15 @@ func (sw *scrapeWork) processDataInStreamMode(scrapeTimestamp, realTimestamp int
 	}
 	sw.pushAutoMetrics(am, scrapeTimestamp)
 
-	if !areIdenticalSeries {
+	if !areIdenticalSeries && (lastScrapeSuccess || err == nil) {
 		// Send stale markers for disappeared metrics with the real scrape timestamp
 		// in order to guarantee that query doesn't return data after this time for the disappeared metrics.
 		sw.sendStaleSeries(lastScrapeStr, bodyString, realTimestamp, false)
+	}
+
+	if !areIdenticalSeries && err == nil {
+		// Only update last scrape result when the current scrape is successful.
+		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10653.
 		sw.storeLastScrape(bodyString)
 		sw.lastScrapeLen = len(bodyString)
 	}
@@ -742,7 +820,7 @@ type leveledWriteRequestCtxPool struct {
 
 func (lwp *leveledWriteRequestCtxPool) Get(labelsLen int) *writeRequestCtx {
 	id, _ := lwp.getPoolIDAndCapacity(labelsLen)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if id < 0 || id >= len(lwp.pools) {
 			break
 		}
@@ -926,6 +1004,7 @@ func getLabelsHash(labels []prompb.Label) uint64 {
 
 	for _, label := range labels {
 		b = append(b, label.Name...)
+		b = append(b, '=')
 		b = append(b, label.Value...)
 	}
 	h := xxhash.Sum64(b)

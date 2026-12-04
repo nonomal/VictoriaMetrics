@@ -1,4 +1,5 @@
-import { APP_TYPE, AppType } from "../constants/appType";
+import { TimeParams } from "../types";
+import { getCardinalityTenantPeriod } from "../pages/CardinalityPanel/helpers";
 
 const router = {
   home: "/",
@@ -12,7 +13,6 @@ const router = {
   activeQueries: "/active-queries",
   queryAnalyzer: "/query-analyzer",
   icons: "/icons",
-  anomaly: "/anomaly",
   query: "/query",
   rawQuery: "/raw-query",
   downsamplingDebug: "/downsampling-filters-debug",
@@ -21,11 +21,14 @@ const router = {
   notifiers: "/notifiers",
 };
 
+export interface TenantPeriodContext {
+  searchParams: URLSearchParams;
+}
+
 export interface RouterOptionsHeader {
   tenant?: boolean;
   stepControl?: boolean;
   timeSelector?: boolean;
-  executionControls?: ExecutionControlsProps;
   globalSettings?: boolean;
   cardinalityDatePicker?: boolean;
 }
@@ -33,11 +36,7 @@ export interface RouterOptionsHeader {
 export interface RouterOptions {
   title?: string;
   header: RouterOptionsHeader;
-}
-
-interface ExecutionControlsProps {
-  tooltip: string;
-  useAutorefresh: boolean;
+  getTenantPeriod?: (context: TenantPeriodContext) => TimeParams;
 }
 
 const routerOptionsDefault = {
@@ -45,40 +44,20 @@ const routerOptionsDefault = {
     tenant: true,
     stepControl: true,
     timeSelector: true,
-    executionControls: {
-      tooltip: "Refresh dashboard",
-      useAutorefresh: true,
-    }
   },
 };
 
-const getDefaultOptions = (appType: AppType) => {
-  switch (appType) {
-    case AppType.vmanomaly:
-      return {
-        title: "Anomaly exploration",
-        ...routerOptionsDefault,
-      };
-    default:
-      return {
-        title: "Query",
-        ...routerOptionsDefault,
-      };
-  }
-};
-
 export const routerOptions: { [key: string]: RouterOptions } = {
-  [router.home]: getDefaultOptions(APP_TYPE),
+  [router.home]: {
+    title: "Query",
+    ...routerOptionsDefault,
+  },
   [router.rawQuery]: {
     title: "Raw query",
     header: {
       tenant: true,
       stepControl: false,
       timeSelector: true,
-      executionControls: {
-        tooltip: "Refresh dashboard",
-        useAutorefresh: true,
-      }
     },
   },
   [router.metrics]: {
@@ -95,11 +74,13 @@ export const routerOptions: { [key: string]: RouterOptions } = {
       tenant: true,
       cardinalityDatePicker: true,
     },
+    getTenantPeriod: getCardinalityTenantPeriod,
   },
   [router.topQueries]: {
     title: "Top queries",
     header: {
       tenant: true,
+      timeSelector: true,
     },
   },
   [router.trace]: {
@@ -116,21 +97,11 @@ export const routerOptions: { [key: string]: RouterOptions } = {
   },
   [router.rules]: {
     title: "Rules",
-    header: {
-      executionControls: {
-        tooltip: "Refresh alerts",
-        useAutorefresh: false,
-      }
-    },
+    header: {},
   },
   [router.notifiers]: {
     title: "Notifiers",
-    header: {
-      executionControls: {
-        tooltip: "Refresh notifiers",
-        useAutorefresh: false,
-      },
-    },
+    header: {},
   },
   [router.withTemplate]: {
     title: "WITH templates",
@@ -148,7 +119,6 @@ export const routerOptions: { [key: string]: RouterOptions } = {
     title: "Icons",
     header: {},
   },
-  [router.anomaly]: getDefaultOptions(AppType.vmanomaly),
   [router.query]: {
     title: "Query",
     ...routerOptionsDefault,

@@ -1,9 +1,10 @@
 package storage
 
 import (
+	"context"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fasttime"
@@ -46,17 +47,25 @@ func (dbs *legacyIndexDBs) decRef() {
 	}
 }
 
-func (dbs *legacyIndexDBs) appendTo(dst []*indexDB) []*indexDB {
+func (dbs *legacyIndexDBs) appendTo(dst []indexDBWithType) []indexDBWithType {
 	if dbs == nil {
 		// No legacy indexDBs, nothing to append.
 		return dst
 	}
 
 	if dbs.idbPrev != nil {
-		dst = append(dst, dbs.idbPrev.idb)
+		idbt := indexDBWithType{
+			idb: dbs.idbPrev.idb,
+			t:   indexDBTypeLegacyPrev,
+		}
+		dst = append(dst, idbt)
 	}
 	if dbs.idbCurr != nil {
-		dst = append(dst, dbs.idbCurr.idb)
+		idbt := indexDBWithType{
+			idb: dbs.idbCurr.idb,
+			t:   indexDBTypeLegacyCurr,
+		}
+		dst = append(dst, idbt)
 	}
 	return dst
 }
@@ -106,9 +115,7 @@ func (s *Storage) mustOpenLegacyIndexDBTables(path string) *legacyIndexDBs {
 		}
 		tableNames = append(tableNames, tableName)
 	}
-	sort.Slice(tableNames, func(i, j int) bool {
-		return tableNames[i] < tableNames[j]
-	})
+	slices.Sort(tableNames)
 
 	if len(tableNames) > 3 {
 		// Remove all the tables except the last three tables.
@@ -173,11 +180,7 @@ func (s *Storage) startLegacyRetentionWatcher() {
 	if !s.hasLegacyIndexDBs() {
 		return
 	}
-	s.legacyRetentionWatcherWG.Add(1)
-	go func() {
-		s.legacyRetentionWatcher()
-		s.legacyRetentionWatcherWG.Done()
-	}()
+	s.legacyRetentionWatcherWG.Go(s.legacyRetentionWatcher)
 }
 
 func (s *Storage) legacyRetentionWatcher() {
@@ -274,7 +277,7 @@ func (s *Storage) legacyMustRotateIndexDB(currentTime time.Time) {
 	s.legacyNextRotationTimestamp.Store(nextRotationTimestamp)
 }
 
-func (s *Storage) legacyDeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
+func (s *Storage) legacyDeleteSeries(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (*uint64set.Set, error) {
 	legacyIDBs := s.getLegacyIndexDBs()
 	defer s.putLegacyIndexDBs(legacyIDBs)
 
@@ -287,22 +290,22 @@ func (s *Storage) legacyDeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters,
 
 	if idbPrev := legacyIDBs.getIDBPrev(); idbPrev != nil {
 		qt.Printf("start deleting from previous legacy indexDB")
-		dmis, err := idbPrev.DeleteSeries(qt, tfss, maxMetrics)
+		dmis, err := idbPrev.DeleteSeries(ctx, qt, tfss, maxMetrics)
 		if err != nil {
 			return nil, err
 		}
 		qt.Printf("deleted %d metricIDs from previous legacy indexDB", dmis.Len())
-		all.UnionMayOwn(dmis)
+		all.Union(dmis)
 	}
 
 	if idbCurr := legacyIDBs.getIDBCurr(); idbCurr != nil {
 		qt.Printf("start deleting from current legacy indexDB")
-		dmis, err := idbCurr.DeleteSeries(qt, tfss, maxMetrics)
+		dmis, err := idbCurr.DeleteSeries(ctx, qt, tfss, maxMetrics)
 		if err != nil {
 			return nil, err
 		}
 		qt.Printf("deleted %d metricIDs from current legacy indexDB", dmis.Len())
-		all.UnionMayOwn(dmis)
+		all.Union(dmis)
 	}
 
 	return all, nil
@@ -368,4 +371,41 @@ func (s *Storage) legacyMustCloseIndexDBs() {
 	if legacyIDBs.idbCurr != nil {
 		legacyIDBs.idbCurr.MustClose()
 	}
+}
+
+func (s *Storage) legacyGetTSDBStatus(ctx context.Context, qt *querytracer.Tracer, tfss []*TagFilters, date uint64, focusLabel string, topN, maxMetrics int) (*TSDBStatus, error) {
+	legacyIDBs := s.getLegacyIndexDBs()
+	defer s.putLegacyIndexDBs(legacyIDBs)
+
+	if legacyIDBs.getIDBCurr() != nil {
+		idbName := legacyIDBs.getIDBCurr().name
+		qt.Printf("collect TSDB status in current legacy indexDB %s", idbName)
+		res, err := legacyIDBs.getIDBCurr().GetTSDBStatus(ctx, qt, tfss, date, focusLabel, topN, maxMetrics)
+		if err != nil {
+			return nil, err
+		}
+		if res.hasEntries() {
+			qt.Printf("collected TSDB status in current legacy indexDB %s", idbName)
+			return res, nil
+		} else {
+			qt.Printf("TSDB status was not found in current legacy indexDB %s", idbName)
+		}
+	}
+
+	if legacyIDBs.getIDBPrev() != nil {
+		idbName := legacyIDBs.getIDBPrev().name
+		qt.Printf("collect TSDB status in previous legacy indexDB %s", idbName)
+		res, err := legacyIDBs.getIDBPrev().GetTSDBStatus(ctx, qt, tfss, date, focusLabel, topN, maxMetrics)
+		if err != nil {
+			return nil, err
+		}
+		if res.hasEntries() {
+			qt.Printf("collected TSDB status in previous legacy indexDB %s", idbName)
+			return res, nil
+		} else {
+			qt.Printf("TSDB status was not found in previous legacy indexDB %s", idbName)
+		}
+	}
+
+	return &TSDBStatus{}, nil
 }

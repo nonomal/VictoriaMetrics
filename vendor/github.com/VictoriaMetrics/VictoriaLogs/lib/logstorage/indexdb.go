@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding"
@@ -105,7 +106,7 @@ func mustOpenIndexdb(path, partitionName string, s *Storage) *indexdb {
 		s:             s,
 	}
 	var isReadOnly atomic.Bool
-	idb.tb = mergeset.MustOpenTable(path, s.flushInterval, idb.invalidateStreamFilterCache, mergeTagToStreamIDsRows, &isReadOnly)
+	idb.tb = mergeset.MustOpenTable(path, s.flushInterval, idb.invalidateStreamFilterCache, time.Second, mergeTagToStreamIDsRows, &isReadOnly)
 	return idb
 }
 
@@ -142,6 +143,28 @@ func (idb *indexdb) updateStats(d *IndexdbStats) {
 	d.IndexdbInmemoryMergesCount += tm.InmemoryMergesCount
 	d.IndexdbFileItemsMerged += tm.FileItemsMerged
 	d.IndexdbInmemoryItemsMerged += tm.InmemoryItemsMerged
+}
+
+func (idb *indexdb) appendStreamString(dst []byte, sid *streamID) []byte {
+	bb := bbPool.Get()
+	defer bbPool.Put(bb)
+
+	bb.B = idb.appendStreamTagsByStreamID(bb.B, sid)
+	if len(bb.B) == 0 {
+		// Couldn't find stream tags by sid. This may be the case when the corresponding log stream
+		// was recently registered and its tags aren't visible to search yet.
+		// The stream tags must become visible in a few seconds.
+		// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/6042
+		return dst
+	}
+
+	st := GetStreamTags()
+	streamTagsCanonical := bytesutil.ToUnsafeString(bb.B)
+	mustUnmarshalStreamTagsInplace(st, streamTagsCanonical)
+	dst = st.marshalString(dst)
+	PutStreamTags(st)
+
+	return dst
 }
 
 func (idb *indexdb) appendStreamTagsByStreamID(dst []byte, sid *streamID) []byte {
@@ -346,8 +369,8 @@ func (is *indexSearch) getStreamIDsForNonEmptyTagValue(tenantID TenantID, tagNam
 	ts := &is.ts
 	kb := &is.kb
 	kb.B = marshalCommonPrefix(kb.B[:0], nsPrefixTagToStreamIDs, tenantID)
-	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagName))
-	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagValue))
+	kb.B = marshalTagValue(kb.B, tagName)
+	kb.B = marshalTagValue(kb.B, tagValue)
 	prefix := kb.B
 	ts.Seek(prefix)
 	for ts.NextItem() {
@@ -410,7 +433,7 @@ func (is *indexSearch) getStreamIDsForTagName(tenantID TenantID, tagName string)
 	ts := &is.ts
 	kb := &is.kb
 	kb.B = marshalCommonPrefix(kb.B[:0], nsPrefixTagToStreamIDs, tenantID)
-	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagName))
+	kb.B = marshalTagValue(kb.B, tagName)
 	prefix := kb.B
 	ts.Seek(prefix)
 	for ts.NextItem() {
@@ -442,7 +465,7 @@ func (is *indexSearch) getStreamIDsForTagRegexp(tenantID TenantID, tagName strin
 	ts := &is.ts
 	kb := &is.kb
 	kb.B = marshalCommonPrefix(kb.B[:0], nsPrefixTagToStreamIDs, tenantID)
-	kb.B = marshalTagValue(kb.B, bytesutil.ToUnsafeBytes(tagName))
+	kb.B = marshalTagValue(kb.B, tagName)
 	prefix := kb.B
 	ts.Seek(prefix)
 	for ts.NextItem() {
@@ -513,7 +536,7 @@ func (is *indexSearch) getTenantIDs() []TenantID {
 
 func (idb *indexdb) mustRegisterStream(streamID *streamID, streamTagsCanonical string) {
 	st := GetStreamTags()
-	mustUnmarshalStreamTags(st, streamTagsCanonical)
+	mustUnmarshalStreamTagsInplace(st, streamTagsCanonical)
 	tenantID := streamID.tenantID
 
 	bi := getBatchItems()
@@ -561,6 +584,7 @@ func (idb *indexdb) invalidateStreamFilterCache() {
 }
 
 func (idb *indexdb) marshalStreamFilterCacheKey(dst []byte, tenantIDs []TenantID, sf *StreamFilter) []byte {
+	dst = encoding.MarshalUint64(dst, idb.s.partitionCacheGeneration.Load())
 	dst = encoding.MarshalUint32(dst, idb.filterStreamCacheGeneration.Load())
 	dst = encoding.MarshalBytes(dst, bytesutil.ToUnsafeBytes(idb.partitionName))
 	dst = encoding.MarshalVarUint64(dst, uint64(len(tenantIDs)))
@@ -588,7 +612,7 @@ func (idb *indexdb) loadStreamIDsFromCache(tenantIDs []TenantID, sf *StreamFilte
 	}
 	src := data[nSize:]
 	streamIDs := make([]streamID, n)
-	for i := uint64(0); i < n; i++ {
+	for i := range n {
 		tail, err := streamIDs[i].unmarshal(src)
 		if err != nil {
 			logger.Panicf("BUG: unexpected error when unmarshaling streamID #%d: %s", i, err)
@@ -605,7 +629,7 @@ func (idb *indexdb) storeStreamIDsToCache(tenantIDs []TenantID, sf *StreamFilter
 	// marshal streamIDs
 	var b []byte
 	b = encoding.MarshalVarUint64(b, uint64(len(streamIDs)))
-	for i := 0; i < len(streamIDs); i++ {
+	for i := range streamIDs {
 		b = streamIDs[i].marshal(b)
 	}
 
@@ -850,7 +874,10 @@ type tagToStreamIDsRowParser struct {
 	streamIDsParsed bool
 
 	// Tag contains parsed tag after Init call
-	Tag streamTag
+	Tag Field
+
+	// tagBuf is a buffer used during Tag parsing.
+	tagBuf []byte
 
 	// tail contains the remaining unparsed streamIDs
 	tail []byte
@@ -860,7 +887,8 @@ func (sp *tagToStreamIDsRowParser) Reset() {
 	sp.TenantID.Reset()
 	sp.StreamIDs = sp.StreamIDs[:0]
 	sp.streamIDsParsed = false
-	sp.Tag.reset()
+	sp.Tag.Reset()
+	sp.tagBuf = sp.tagBuf[:0]
 	sp.tail = nil
 }
 
@@ -877,7 +905,7 @@ func (sp *tagToStreamIDsRowParser) Init(b []byte) error {
 	if nsPrefix != nsPrefixTagToStreamIDs {
 		return fmt.Errorf("invalid prefix for tenantID:name:value -> streamIDs row %q; got %d; want %d", b, nsPrefix, nsPrefixTagToStreamIDs)
 	}
-	tail, err = sp.Tag.indexdbUnmarshal(tail)
+	tail, sp.tagBuf, err = sp.Tag.indexdbUnmarshal(tail, sp.tagBuf[:0])
 	if err != nil {
 		return fmt.Errorf("cannot unmarshal tag from tenantID:name:value -> streamIDs row %q: %w", b, err)
 	}
@@ -915,7 +943,7 @@ func (sp *tagToStreamIDsRowParser) InitOnlyTail(tail []byte) error {
 //
 // Prefix contains (tenantID:name:value)
 func (sp *tagToStreamIDsRowParser) EqualPrefix(x *tagToStreamIDsRowParser) bool {
-	if !sp.TenantID.equal(&x.TenantID) {
+	if !sp.TenantID.Equal(&x.TenantID) {
 		return false
 	}
 	if !sp.Tag.equal(&x.Tag) {
@@ -939,7 +967,7 @@ func (sp *tagToStreamIDsRowParser) ParseStreamIDs() {
 	sp.StreamIDs = slicesutil.SetLength(sp.StreamIDs, n)
 	streamIDs := sp.StreamIDs
 	_ = streamIDs[n-1]
-	for i := 0; i < n; i++ {
+	for i := range n {
 		var err error
 		tail, err = streamIDs[i].unmarshal(tail)
 		if err != nil {

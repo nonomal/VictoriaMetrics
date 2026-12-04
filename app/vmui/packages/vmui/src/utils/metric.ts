@@ -22,7 +22,7 @@ export const getNameForMetric = (result: MetricBase, alias?: string, showQueryNu
 };
 
 export const getLabelAlias = (fields: { [p: string]: string }, alias: string) => {
-  return alias.replace(/\{\{(\w+)}}/g, (_, key) => fields[key] || "");
+  return alias.replace(/\{\{([^{}]+)}}/g, (_, key) => fields[key] || "");
 };
 
 export const promValueToNumber = (s: string): number => {
@@ -51,4 +51,8 @@ export const isHistogramData = (result: MetricBase[]) => {
   });
 
   return isHistogram && result.every(r => histogramLabels.some(l => l in r.metric));
+};
+
+export const escapeLabelName = (s: string) => {
+  return s.replace(/([\\./-])/g, "\\$1");
 };

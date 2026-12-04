@@ -1,6 +1,7 @@
 ---
 weight: 38
 title: Relabeling cookbook
+description: "Metrics relabeling cookbook. Filtering, label manipulation, and enrichment patterns."
 menu:
   docs:
     parent: "victoriametrics"
@@ -11,6 +12,7 @@ aliases:
   - /relabeling.html
   - /relabeling/index.html
   - /relabeling/
+  - /victoria-metrics/relabeling/
 ---
 
 The relabeling cookbook provides practical examples and patterns for
@@ -23,6 +25,11 @@ VictoriaMetrics and vmagent support Prometheus-style relabeling with
 The following articles contain useful information about Prometheus relabeling:
 
 - [How to use Relabeling in Prometheus and VictoriaMetrics](https://valyala.medium.com/how-to-use-relabeling-in-prometheus-and-victoriametrics-8b90fc22c4b2)
+- [Life of a label](https://www.robustperception.io/life-of-a-label)
+- [Discarding targets and timeseries with relabeling](https://www.robustperception.io/relabelling-can-discard-targets-timeseries-and-alerts)
+- [Dropping labels at scrape time](https://www.robustperception.io/dropping-metrics-at-scrape-time-with-prometheus)
+- [Extracting labels from legacy metric names](https://www.robustperception.io/extracting-labels-from-legacy-metric-names)
+- [relabel_configs vs metric_relabel_configs](https://www.robustperception.io/relabel_configs-vs-metric_relabel_configs)
 
 ## Relabeling Stages
 
@@ -351,9 +358,6 @@ see two types of targets:
   service discovery, before any relabeling rules are applied. This includes
   targets that may later be dropped.
 
-_This option is only available when the component is started with the
-`-promscrape.dropOriginalLabels=false` flag._
-
 {{% collapse name="How to use `/targets` page?" %}}
 
 This `/targets` page helps answer the following questions:
@@ -373,17 +377,11 @@ to all metrics scraped from that target.
 You can click the label column of the target to see the original labels
 **before** any relabeling was applied.
 
-_This option is only available when the component is started with the
-`-promscrape.dropOriginalLabels=false` flag._
-
 **3. Why does a target have a certain set of labels?**
 
 Click the `target` link in the `debug relabeling` column. This opens a
 step-by-step view of how the relabeling rules were applied to the original
 labels.
-
-_This option is only available when the component is started with the
-`-promscrape.dropOriginalLabels=false` flag._
 
 **4. How are metric relabeling rules applied to scraped metrics?**
 
@@ -407,9 +405,6 @@ Each column on the page shows important details:
 This page shows all
 [discovered targets](https://docs.victoriametrics.com/victoriametrics/sd_configs/).
 
-_This option is only available when the component is started with the
-`-promscrape.dropOriginalLabels=false` flag._
-
 It helps answer the following questions:
 
 **1. Why are some targets dropped during service discovery or showing unexpected
@@ -432,7 +427,7 @@ target.
 ### Service Discovery Relabeling Cheatsheet
 
 **Target-level relabeling** is applied during
-[service discovery](https://docs.victoriametrics.com/victoriametrics/sd_configs/#prometheus-service-discovery)
+[service discovery](https://docs.victoriametrics.com/victoriametrics/sd_configs/)
 and affects the targets (which will be scraped), their labels and all the
 metrics scraped from them:
 
@@ -519,6 +514,7 @@ URLs for scrape targets are composed of the following parts:
     [scrape_config](https://docs.victoriametrics.com/victoriametrics/sd_configs/#scrape_configs)
     or by updating/setting the corresponding `__param_*` labels during
     relabeling.
+- Unix domain socket path (e.g. `/var/run/node_exporter.sock`) can be configured during target relabeling via a special label - `__unix_socket__`. If this label is set, `vmagent` tunnels the scrape request through the specified Unix domain socket instead of connecting to a TCP socket. The `__address__` label is still used to populate the `instance` label and construct the HTTP request URL, but the actual network connection goes through the Unix socket. See [Scraping targets via unix sockets](https://docs.victoriametrics.com/victoriametrics/vmagent/#scraping-targets-via-unix-sockets).
 
 The resulting scrape URL looks like the following:
 
@@ -1104,7 +1100,7 @@ section instead of `relabel_configs` section. They serve different purposes:
   targets and removed after relabeling:
   - Meta-labels starting with the `__meta_` prefix. The specific sets of labels
     for each supported service discovery option are listed in
-    [Prometheus Service Discovery](https://docs.victoriametrics.com/victoriametrics/sd_configs/#prometheus-service-discovery).
+    [Prometheus Service Discovery](https://docs.victoriametrics.com/victoriametrics/sd_configs/#supported-service-discovery-configs).
   - Additional labels with the `__` prefix other than `__meta_` labels, such as
     [`__scheme__` or `__address__`](#how-to-modify-scrape-urls-in-targets). It
     is common practice to store temporary labels with names starting with `__`

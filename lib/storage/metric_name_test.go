@@ -6,6 +6,25 @@ import (
 	"testing"
 )
 
+// marshalRaw marshals mn to dst and returns the result.
+//
+// The results may be unmarshaled with MetricName.UnmarshalRaw.
+//
+// This function is for testing purposes. MarshalMetricNameRaw must be used
+// in prod instead.
+func (mn *MetricName) marshalRaw(dst []byte) []byte {
+	dst = marshalBytesFast(dst, nil)
+	dst = marshalBytesFast(dst, mn.MetricGroup)
+
+	mn.sortTags()
+	for i := range mn.Tags {
+		tag := &mn.Tags[i]
+		dst = marshalBytesFast(dst, tag.Key)
+		dst = marshalBytesFast(dst, tag.Value)
+	}
+	return dst
+}
+
 func TestMetricNameString(t *testing.T) {
 	f := func(mn *MetricName, resultExpected string) {
 		t.Helper()
@@ -88,10 +107,10 @@ func TestMetricNameMarshalDuplicateKeys(t *testing.T) {
 }
 
 func TestMetricNameMarshalUnmarshal(t *testing.T) {
-	for i := 0; i < 10; i++ {
-		for tagsCount := 0; tagsCount < 10; tagsCount++ {
+	for i := range 10 {
+		for tagsCount := range 10 {
 			var mn MetricName
-			for j := 0; j < tagsCount; j++ {
+			for j := range tagsCount {
 				key := fmt.Sprintf("key_%d_%d_\x00\x01\x02", i, j)
 				value := fmt.Sprintf("\x02\x00\x01value_%d_%d", i, j)
 				mn.AddTag(key, value)
@@ -130,10 +149,10 @@ func TestMetricNameMarshalUnmarshal(t *testing.T) {
 }
 
 func TestMetricNameMarshalUnmarshalRaw(t *testing.T) {
-	for i := 0; i < 10; i++ {
-		for tagsCount := 0; tagsCount < 10; tagsCount++ {
+	for i := range 10 {
+		for tagsCount := range 10 {
 			var mn MetricName
-			for j := 0; j < tagsCount; j++ {
+			for j := range tagsCount {
 				key := fmt.Sprintf("key_%d_%d_\x00\x01\x02", i, j)
 				value := fmt.Sprintf("\x02\x00\x01value_%d_%d", i, j)
 				mn.AddTag(key, value)

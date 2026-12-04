@@ -27,6 +27,7 @@ var benchOutputs = []string{
 	"stddev",
 	"stdvar",
 	"sum_samples",
+	"sum_samples_total",
 	"total",
 	"total_prometheus",
 	"unique_samples",
@@ -53,7 +54,7 @@ func benchmarkAggregatorsPush(b *testing.B, output string) {
 	b.RunParallel(func(pb *testing.PB) {
 		var matchIdxs []uint32
 		for pb.Next() {
-			for i := 0; i < loops; i++ {
+			for range loops {
 				matchIdxs = a.Push(benchSeries, matchIdxs)
 			}
 		}
@@ -74,14 +75,14 @@ func newBenchAggregators(outputs []string, pushFunc PushFunc) *Aggregators {
 `, strings.Join(outputsQuoted, ","))
 	a, err := LoadFromData([]byte(config), pushFunc, nil, "some_alias")
 	if err != nil {
-		panic(fmt.Errorf("unexpected error when initializing aggregators: %s", err))
+		panic(fmt.Errorf("unexpected error when initializing aggregators: %w", err))
 	}
 	return a
 }
 
 func newBenchSeries(seriesCount int) []prompb.TimeSeries {
 	a := make([]string, 0, seriesCount)
-	for j := 0; j < seriesCount; j++ {
+	for j := range seriesCount {
 		s := fmt.Sprintf(`http_requests_total{path="/foo/%d",job="foo_%d",instance="bar",pod="pod-123232312",namespace="kube-foo-bar",node="node-123-3434-443",`+
 			`some_other_label="foo-bar-baz",environment="prod",label1="value1",label2="value2",label3="value3"} %d`, j, j%100, j*1000)
 		a = append(a, s)
@@ -109,7 +110,7 @@ func BenchmarkConcurrentAggregatorsPush(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		var matchIdxs []uint32
 		for pb.Next() {
-			for i := 0; i < loops; i++ {
+			for range loops {
 				matchIdxs = a.Push(benchSeries, matchIdxs)
 			}
 		}
@@ -133,7 +134,7 @@ func newPerOutputBenchAggregators(outputs []string, pushFunc PushFunc) *Aggregat
 
 	a, err := LoadFromData([]byte(config), pushFunc, nil, "some_alias")
 	if err != nil {
-		panic(fmt.Errorf("unexpected error when initializing aggregators: %s", err))
+		panic(fmt.Errorf("unexpected error when initializing aggregators: %w", err))
 	}
 	return a
 }

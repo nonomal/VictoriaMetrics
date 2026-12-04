@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/VictoriaMetrics/metrics"
+
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
 )
 
@@ -23,14 +25,14 @@ func benchmarkDedupAggr(b *testing.B, samplesPerPush int) {
 
 	const loops = 2
 	benchSamples := newBenchSamples(samplesPerPush)
-	da := newDedupAggr()
+	da := newDedupAggr(metrics.NewSet(), "")
 
 	b.ResetTimer()
 	b.ReportAllocs()
 	b.SetBytes(int64(samplesPerPush * loops))
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			for i := 0; i < loops; i++ {
+			for range loops {
 				da.pushSamples(benchSamples, 0, false)
 			}
 			da.flush(flushSamples, 0, false)

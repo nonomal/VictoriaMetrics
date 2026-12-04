@@ -33,7 +33,7 @@
       display: flex;
       align-items: center;
       justify-content: flex-end;
-      gap: $padding-global;
+      gap: $padding-small;
 
       a {
         color: $color-text-secondary;
@@ -54,6 +54,10 @@
       &:last-child {
         border-bottom: none;
         padding-bottom: 0;
+      }
+
+      &__error {
+        color: $color-error;
       }
 
       &__row {

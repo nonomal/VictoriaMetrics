@@ -678,7 +678,7 @@ func TestGetCommonPrefix(t *testing.T) {
 func TestGetRegexpFromCache(t *testing.T) {
 	f := func(s string, orValuesExpected, expectedMatches, expectedMismatches []string, suffixExpected string) {
 		t.Helper()
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			rcv, err := getRegexpFromCache(s)
 			if err != nil {
 				t.Fatalf("unexpected error for s=%q: %s", s, err)
@@ -967,6 +967,19 @@ func TestTagFilterMatchSuffix(t *testing.T) {
 		match("barx")
 		match("pbarx")
 	})
+	t.Run("regexp-prefix-word-boundary-suffix", func(_ *testing.T) {
+		value := "http\\b.*"
+		isNegative := false
+		isRegexp := true
+		expectedPrefix := tvNoTrailingTagSeparator("")
+		init(value, isNegative, isRegexp, expectedPrefix)
+
+		// \b depends on the char before it, so it must be matched together with the http prefix
+		match("http")
+		match("http.requests")
+		mismatch("https")
+		mismatch("httpx.requests")
+	})
 	t.Run("regexp-or-suffixes", func(t *testing.T) {
 		value := "http(foo|bar)"
 		isNegative := false
@@ -1179,7 +1192,7 @@ func TestSimplifyRegexp(t *testing.T) {
 	f("foo[x]*", "foo", "x*")
 	f("foo[^x]*", "foo", "[^x]*")
 	f("foo[x]*bar", "foo", "x*bar")
-	f("fo\\Bo[x]*bar?", "fo", "\\Box*bar?")
+	f("fo\\Bo[x]*bar?", "", "fo\\Box*bar?")
 	f("foo[^s]+bar", "foo", "[^s]+bar")
 	f("a(b|c[dz]*)[eqw]+", "a", "(?:b|c[dz]*)[eqw]+")
 	f("ab|ad", "a", "[bd]")
@@ -1405,4 +1418,39 @@ func TestTagFilterLess(t *testing.T) {
 	}
 	f(prefixA, prefixB, true)
 	f(prefixB, prefixA, false)
+}
+
+func TestTagFilters_Add(t *testing.T) {
+	tfs := NewTagFilters()
+	f := func(k, v string, isNegative, isRegexp bool, want int) {
+		t.Helper()
+		if err := tfs.Add([]byte(k), []byte(v), isNegative, isRegexp); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		if got := len(tfs.tfs); got != want {
+			t.Fatalf("unexpected tfs count: got %d, want %d", got, want)
+		}
+	}
+
+	// .* filter matches anything and therefore is not added to tfs.
+	f("key0", ".*", false, true, 0)
+
+	// empty filter matches only empty label values and is added to tfs.
+	f("key1", "", false, false, 1)
+
+	f("key2", "value", false, false, 2)
+	f("key3", "value.*", false, true, 3)
+	f("key4", "value", true, false, 4)
+	f("key5", "value.*", true, true, 5)
+
+	// .* filter matches anything and therefore is not added to tfs.
+	f("", ".*", false, true, 5)
+
+	// empty filter matches only empty label values and is added to tfs.
+	f("", "", false, false, 6)
+
+	f("", "value", false, false, 7)
+	f("", "value.*", false, true, 8)
+	f("", "value", true, false, 9)
+	f("", "value.*", true, true, 10)
 }
